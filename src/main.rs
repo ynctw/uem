@@ -510,4 +510,55 @@ mod router_tests {
         assert!(!text.contains("uem_ttft_ms_count{"));
         assert!(!text.contains(&env.client_key));
     }
+
+    /// `GET /v1/audio/voices` shows only voices the caller can use on `/v1/audio/speech`.
+    #[tokio::test]
+    async fn voice_listing_shows_only_voices_the_caller_can_use() {
+        let env = TestEnv::new().await;
+        let tts = env
+            .db
+            .upsert_backend(
+                None,
+                "tts-a".to_string(),
+                "tts".to_string(),
+                "http://127.0.0.1:9".to_string(),
+                None,
+                false,
+                true,
+                vec![],
+            )
+            .unwrap();
+        env.add_voice_alias("narrator", &tts.id, Some("kokoro-v1"), "af_heart");
+        env.add_voice_alias("choir", &tts.id, Some("kokoro-v2"), "bf_mid");
+
+        // The admin profile reaches every voice on an enabled TTS backend.
+        let (status, text) = status_of(
+            env.state.clone(),
+            get_req("/v1/audio/voices", Some(&env.admin_key)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert!(text.contains("narrator"), "{text}");
+
+        // The restricted client has no exposure on that backend, so it sees neither alias.
+        let (status, text) = status_of(
+            env.state.clone(),
+            get_req("/v1/audio/voices", Some(&env.client_key)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert!(!text.contains("narrator"), "{text}");
+        assert!(!text.contains("choir"), "{text}");
+
+        // One exposure that reaches the backend and the pinned model shows that voice only.
+        env.add_exposure(&env.client_id, "tts-a", Some(&tts.id), Some("kokoro-v1"));
+        let (status, text) = status_of(
+            env.state.clone(),
+            get_req("/v1/audio/voices", Some(&env.client_key)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert!(text.contains("narrator"), "{text}");
+        assert!(!text.contains("choir"), "{text}");
+    }
 }
