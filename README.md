@@ -10,13 +10,20 @@ A lightweight, high-performance **Rust** AI gateway for homelabs running local L
 - **Unified TTS voice & model aliasing:** Normalizes divergent upstream voice endpoints into one consistent `/v1/audio/voices` schema with optional custom voice and model aliases.
 - **Embedded Web GUI + Admin REST API + `uem ctl` CLI:** 100% parity between the browser UI (login + HttpOnly cookie) and agent automation (`uem_admin_...` Bearer keys). See [`AGENT_GUIDE.md`](AGENT_GUIDE.md).
 - **Three-tier RAM-first logging + Live Raw Body Inspector:** Writes hot telemetry and opt-in raw bodies to `/scratch` (`tmpfs`), flushes to `/logs` on a custom interval (default 12h + `SIGTERM`), and zstd-archives logs older than 30 days to `/archive`.
-- **Optional custom TLS & lab Root CA** (`rustls`) and native **Prometheus `/metrics`** endpoint.
+- **Optional custom TLS & lab Root CA** (`rustls`) and a **Prometheus `/metrics`** endpoint behind `UEM_METRICS_TOKEN`.
 
 ## Quick Start (Docker)
 
 ```bash
 docker compose up -d --build
-docker logs uem   # shows initial bootstrap admin password + admin Bearer token
+# First boot writes the generated admin password and admin Bearer key to one file:
+docker compose exec uem cat /data/bootstrap-credentials.txt
 ```
 
+The file has mode `0600`. Delete it after you save the values. Set `UEM_BOOTSTRAP_LOG_SECRETS=1`
+to also print both values to the container log; the compose example in this repository sets it.
+Set `UEM_ADMIN_PASSWORD` to skip password generation.
+
 Open `http://<host>:8090` for the Web GUI, or use `uem ctl --url http://<host>:8090 --token <uem_admin_...> status`.
+`GET /metrics` answers `404` until you set `UEM_METRICS_TOKEN`. Every environment setting is listed
+in [`AGENT_GUIDE.md`](AGENT_GUIDE.md).

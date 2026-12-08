@@ -194,3 +194,28 @@ flags the operator typed on top. A rerun therefore never resets a flag the opera
   requests, then waits up to 5 s for stream pumps to write their telemetry. If the pump wait runs out,
   UEM logs `stream drain timed out` with the number of active streams. Keep `stop_grace_period` above
   the sum of both waits. The compose default `30s` is enough.
+
+## Console access control and body limits
+
+- `GET /metrics` answers `404` when `UEM_METRICS_TOKEN` is unset. With a token set, the request needs
+  `Authorization: Bearer <token>`. A wrong token gets `401`. UEM logs one `WARN` at boot when the
+  variable is unset.
+- Admin routes accept an admin Bearer key or a session cookie. A valid client key gets `403`. A wrong
+  or revoked key gets `401`.
+- `POST /api/auth/password` changes the password of the account the caller authenticated as. A session
+  cannot point at another username; such a request gets `403`. A caller with an admin key must send
+  `username`.
+- Login attempts are limited per source address and username. `UEM_LOGIN_RATE_PER_MIN` (default `10`)
+  sets the number of attempts per 60-second window. A full window gets `429` with `Retry-After`. UEM
+  reads the source address from `X-Forwarded-For` when that header is present, otherwise from the
+  socket. Set that header only on a proxy you control.
+- Login also caps concurrent password verifications at four. A caller that waits more than 5 seconds
+  for a slot gets `503`.
+- Request body limits differ per route group. `/v1/audio/transcriptions` and `/v1/images/edits` accept
+  128 MiB. The other inference routes accept 16 MiB. The console accepts 4 MiB. A larger body gets
+  `413`.
+- On first boot UEM writes generated credentials to `UEM_BOOTSTRAP_SECRETS_FILE`
+  (default `/data/bootstrap-credentials.txt`, mode `0600`). The log names only that path. Set
+  `UEM_BOOTSTRAP_LOG_SECRETS=1` to print the values as well; the compose example in this repository
+  sets it. The file lives in `/data`, so a volume backup keeps it. Delete it after you copy the
+  values.
