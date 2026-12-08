@@ -522,6 +522,223 @@ fn truncate_str(s: &str, max_bytes: usize) -> String {
     format!("{}...[truncated {}B]", &s[..end], s.len() - end)
 }
 
+/// Everything the shared stream pump needs. Each streaming proxy path builds one.
+pub(crate) struct PumpCfg {
+    /// Buffer between the upstream read task and the client body.
+    pub channel_cap: usize,
+    pub start: Instant,
+    pub status: StatusCode,
+    pub status_u16: u16,
+    pub is_binary: bool,
+    pub content_type: String,
+    /// Feed the SSE usage parser; only the chat path sees usage chunks.
+    pub parse_sse_usage: bool,
+    /// True when the request/response pair becomes an Inspector capture.
+    pub capture_enabled: bool,
+    /// An installed interceptor declared `needs_body`, so capture the response for it.
+    pub needs_post_body: bool,
+    pub upstream_headers: HeaderMap,
+    pub ts: String,
+    pub req_id: String,
+    pub client_name: String,
+    pub endpoint: String,
+    pub requested_model: String,
+    pub backend_id: String,
+    pub backend_name: String,
+    pub upstream_model: String,
+    pub voice_in: Option<String>,
+    pub voice_out: Option<String>,
+    /// Value recorded in the telemetry `stream` column.
+    pub stream_flag: bool,
+    pub raw_request: String,
+    pub rewritten_request: String,
+    /// When set, the pump calls `post_response` after the transfer ends.
+    pub post: Option<Box<(RouteRequestContext, RouteDecision)>>,
+}
+
+/// The one streaming pump: copy upstream bytes to the client, stop at once when the client
+/// goes away, and record exactly one telemetry row when the transfer ends.
+pub(crate) fn spawn_stream_pump<S>(
+    state: &Arc<AppState>,
+    mut upstream_stream: S,
+    slot: tokio::sync::OwnedSemaphorePermit,
+    guard: StreamGuard,
+    mut cfg: PumpCfg,
+) -> Response
+where
+    S: futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Unpin + Send + 'static,
+{
+    let out_status = cfg.status;
+    let out_headers = std::mem::take(&mut cfg.upstream_headers);
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(cfg.channel_cap);
+    let state_bg = state.clone();
+    tokio::spawn(async move {
+        let _guard = guard;
+        let _slot = slot;
+        let status_u16 = cfg.status_u16;
+        let mut ttft_ms: Option<u64> = None;
+        let mut captured_resp = Vec::<u8>::new();
+        let mut total_bytes: usize = 0;
+        let mut sse_parser = SseUsageParser::default();
+        let mut stream_err: Option<String> = None;
+
+        let mut client_gone = false;
+        loop {
+            // A client that went away must stop the upstream read at once, not at the next chunk.
+            let chunk_res = tokio::select! {
+                biased;
+                _ = tx.closed() => {
+                    client_gone = true;
+                    break;
+                }
+                next = upstream_stream.next() => next,
+            };
+            let Some(chunk_res) = chunk_res else {
+                break;
+            };
+            match chunk_res {
+                Ok(chunk) => {
+                    if ttft_ms.is_none() && !chunk.is_empty() {
+                        ttft_ms = Some(cfg.start.elapsed().as_millis() as u64);
+                    }
+                    total_bytes += chunk.len();
+                    if !cfg.is_binary {
+                        if cfg.parse_sse_usage {
+                            sse_parser.feed(&chunk);
+                        }
+                        if (cfg.capture_enabled || cfg.needs_post_body)
+                            && captured_resp.len() < MAX_CAPTURE_BYTES
+                        {
+                            let take =
+                                (MAX_CAPTURE_BYTES - captured_resp.len()).min(chunk.len());
+                            captured_resp.extend_from_slice(&chunk[..take]);
+                        }
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = tx.closed() => {
+                            client_gone = true;
+                            break;
+                        }
+                        sent = tx.send(Ok(chunk)) => {
+                            if sent.is_err() {
+                                client_gone = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    stream_err = Some(format!("upstream stream error: {e}"));
+                    let _ = tx.send(Err(std::io::Error::other(e))).await;
+                    break;
+                }
+            }
+        }
+        if cfg.parse_sse_usage {
+            sse_parser.finish();
+        }
+
+        let total_ms = cfg.start.elapsed().as_millis() as u64;
+        let resp_text = if cfg.capture_enabled || cfg.needs_post_body {
+            if cfg.is_binary {
+                format!("<binary {}, {total_bytes} bytes>", cfg.content_type)
+            } else {
+                String::from_utf8_lossy(&captured_resp).to_string()
+            }
+        } else {
+            String::new()
+        };
+
+        // An aborted transfer is a client cancellation, not a clean upstream result.
+        let logged_status = if client_gone {
+            499
+        } else if stream_err.is_some() && total_bytes == 0 {
+            502
+        } else {
+            status_u16
+        };
+
+        if let Some(post) = &cfg.post {
+            state_bg
+                .interceptor
+                .post_response(
+                    &post.0,
+                    &post.1,
+                    logged_status,
+                    if !resp_text.is_empty() {
+                        Some(&resp_text)
+                    } else {
+                        None
+                    },
+                )
+                .await;
+        }
+
+        let body_cap = if cfg.capture_enabled {
+            Some(BodyCapture {
+                request_id: cfg.req_id.clone(),
+                ts: cfg.ts.clone(),
+                client_name: cfg.client_name.clone(),
+                endpoint: cfg.endpoint.clone(),
+                requested_model: cfg.requested_model.clone(),
+                upstream_model: cfg.upstream_model.clone(),
+                raw_request: cfg.raw_request,
+                rewritten_request: cfg.rewritten_request,
+                raw_response: resp_text,
+                status: logged_status,
+                ttft_ms,
+                total_ms,
+            })
+        } else {
+            None
+        };
+
+        let final_error = if client_gone {
+            Some("client_disconnected".to_string())
+        } else {
+            stream_err.or_else(|| {
+                if status_u16 >= 400 {
+                    Some(format!("HTTP {status_u16}"))
+                } else {
+                    None
+                }
+            })
+        };
+
+        state_bg.telemetry.record_request(
+            &RequestLogEntry {
+                id: 0,
+                ts: cfg.ts,
+                request_id: cfg.req_id,
+                client_name: cfg.client_name,
+                endpoint: cfg.endpoint,
+                requested_model: cfg.requested_model,
+                backend_id: cfg.backend_id,
+                backend_name: cfg.backend_name,
+                upstream_model: cfg.upstream_model,
+                voice_in: cfg.voice_in,
+                voice_out: cfg.voice_out,
+                stream: cfg.stream_flag,
+                status: logged_status,
+                ttft_ms,
+                total_ms,
+                prompt_tokens: sse_parser.prompt_tokens,
+                completion_tokens: sse_parser.completion_tokens,
+                error: final_error,
+                has_body: body_cap.is_some(),
+            },
+            body_cap,
+        );
+    });
+
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+    let mut out = Response::new(Body::from_stream(stream));
+    *out.status_mut() = out_status;
+    copy_safe_upstream_headers(&out_headers, out.headers_mut());
+    out
+}
+
 /// A video job id is echoed back into the backend URL. It must stay short, printable, and free
 /// of path or query syntax, so it can never traverse a path or rewrite the request target.
 /// Spaces and other printable punctuation are allowed: backends mint ids in many shapes.
@@ -1130,174 +1347,40 @@ pub async fn proxy_json_endpoint(
                 start,
             );
         };
-        let mut upstream_stream = upstream_resp.bytes_stream();
-        let state_bg = state.clone();
         let stream_guard = StreamGuard::new(&state);
-        let endpoint_owned = endpoint_path.to_string();
-        let ct_owned = content_type.clone();
-        let needs_post_body = state.interceptor.needs_body();
 
-        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
-        tokio::spawn(async move {
-            let _guard = stream_guard;
-            let _slot = slot;
-            let mut ttft_ms: Option<u64> = None;
-            let mut captured_resp = Vec::<u8>::new();
-            let mut total_bytes: usize = 0;
-            let mut sse_parser = SseUsageParser::default();
-            let mut stream_err: Option<String> = None;
-
-            let mut client_gone = false;
-            loop {
-                // A client that went away must stop the upstream read at once, not at the next chunk.
-                let chunk_res = tokio::select! {
-                    biased;
-                    _ = tx.closed() => {
-                        client_gone = true;
-                        break;
-                    }
-                    next = upstream_stream.next() => next,
-                };
-                let Some(chunk_res) = chunk_res else {
-                    break;
-                };
-                match chunk_res {
-                    Ok(chunk) => {
-                        if ttft_ms.is_none() && !chunk.is_empty() {
-                            ttft_ms = Some(start.elapsed().as_millis() as u64);
-                        }
-                        total_bytes += chunk.len();
-                        if !is_binary {
-                            sse_parser.feed(&chunk);
-                            if (capture_enabled || needs_post_body)
-                                && captured_resp.len() < MAX_CAPTURE_BYTES
-                            {
-                                let take =
-                                    (MAX_CAPTURE_BYTES - captured_resp.len()).min(chunk.len());
-                                captured_resp.extend_from_slice(&chunk[..take]);
-                            }
-                        }
-                        tokio::select! {
-                            biased;
-                            _ = tx.closed() => {
-                                client_gone = true;
-                                break;
-                            }
-                            sent = tx.send(Ok(chunk)) => {
-                                if sent.is_err() {
-                                    client_gone = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        stream_err = Some(format!("upstream stream error: {e}"));
-                        let _ = tx
-                            .send(Err(std::io::Error::other(e)))
-                            .await;
-                        break;
-                    }
-                }
-            }
-            sse_parser.finish();
-
-            let total_ms = start.elapsed().as_millis() as u64;
-            let resp_text = if capture_enabled || needs_post_body {
-                if is_binary {
-                    format!("<binary {ct_owned}, {total_bytes} bytes>")
-                } else {
-                    String::from_utf8_lossy(&captured_resp).to_string()
-                }
-            } else {
-                String::new()
-            };
-
-            // An aborted transfer is a client cancellation, not a clean upstream result.
-            let logged_status = if client_gone {
-                499
-            } else if stream_err.is_some() && total_bytes == 0 {
-                502
-            } else {
-                status_u16
-            };
-
-            state_bg
-                .interceptor
-                .post_response(
-                    &rctx,
-                    &decision,
-                    logged_status,
-                    if !resp_text.is_empty() {
-                        Some(&resp_text)
-                    } else {
-                        None
-                    },
-                )
-                .await;
-
-            let body_cap = if capture_enabled {
-                Some(BodyCapture {
-                    request_id: req_id.clone(),
-                    ts: ts.clone(),
-                    client_name: client.name.clone(),
-                    endpoint: endpoint_owned.clone(),
-                    requested_model: requested_model.clone(),
-                    upstream_model: decision.upstream_model.clone(),
-                    raw_request: raw_req_str,
-                    rewritten_request: rewritten_req_str,
-                    raw_response: resp_text,
-                    status: logged_status,
-                    ttft_ms,
-                    total_ms,
-                })
-            } else {
-                None
-            };
-
-            let final_error = if client_gone {
-                Some("client_disconnected".to_string())
-            } else {
-                stream_err.or_else(|| {
-                    if status_u16 >= 400 {
-                        Some(format!("HTTP {status_u16}"))
-                    } else {
-                        None
-                    }
-                })
-            };
-
-            state_bg.telemetry.record_request(
-                &RequestLogEntry {
-                    id: 0,
-                    ts,
-                    request_id: req_id,
-                    client_name: client.name,
-                    endpoint: endpoint_owned,
-                    requested_model,
-                    backend_id: decision.backend_id,
-                    backend_name: decision.backend_name,
-                    upstream_model: decision.upstream_model,
-                    voice_in: requested_voice,
-                    voice_out: decision.upstream_voice,
-                    stream: is_stream,
-                    status: logged_status,
-                    ttft_ms,
-                    total_ms,
-                    prompt_tokens: sse_parser.prompt_tokens,
-                    completion_tokens: sse_parser.completion_tokens,
-                    error: final_error,
-                    has_body: body_cap.is_some(),
-                },
-                body_cap,
-            );
-        });
-
-        let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
-        let mut resp = Response::new(Body::from_stream(stream));
-        *resp.status_mut() = status;
-        copy_safe_upstream_headers(&upstream_headers, resp.headers_mut());
-        return resp;
+        return spawn_stream_pump(
+            &state,
+            upstream_resp.bytes_stream(),
+            slot,
+            stream_guard,
+            PumpCfg {
+                channel_cap: 32,
+                start,
+                status,
+                status_u16,
+                is_binary,
+                content_type,
+                parse_sse_usage: true,
+                capture_enabled,
+                needs_post_body: state.interceptor.needs_body(),
+                upstream_headers,
+                ts,
+                req_id,
+                client_name: client.name,
+                endpoint: endpoint_path.to_string(),
+                requested_model,
+                backend_id: decision.backend_id.clone(),
+                backend_name: decision.backend_name.clone(),
+                upstream_model: decision.upstream_model.clone(),
+                voice_in: requested_voice,
+                voice_out: decision.upstream_voice.clone(),
+                stream_flag: is_stream,
+                raw_request: raw_req_str,
+                rewritten_request: rewritten_req_str,
+                post: Some(Box::new((rctx, decision))),
+            },
+        );
     }
 
     // Non-streaming JSON response (fail with 502 on read error + record telemetry)
@@ -1759,11 +1842,7 @@ pub async fn proxy_multipart_endpoint(
     let is_sse = content_type.to_ascii_lowercase().contains("text/event-stream");
 
     // Stream upstream multipart response (supports large edited images & SSE transcription streams)
-    let mut upstream_stream = resp.bytes_stream();
-    let state_bg = state.clone();
     let stream_guard = StreamGuard::new(&state);
-    let endpoint_owned = endpoint_path.to_string();
-    let ct_owned = content_type.clone();
     let capture_enabled =
         client.capture_bodies || state.db.snapshot().settings.global_capture_bodies;
     let needs_post_body = state.interceptor.needs_body();
@@ -1792,162 +1871,38 @@ pub async fn proxy_multipart_endpoint(
         );
     };
 
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
-    tokio::spawn(async move {
-        let _guard = stream_guard;
-        let _slot = slot;
-        let mut ttft_ms: Option<u64> = None;
-        let mut captured_resp = Vec::<u8>::new();
-        let mut total_bytes: usize = 0;
-        let mut stream_err: Option<String> = None;
-
-        let mut client_gone = false;
-        loop {
-            // A client that went away must stop the upstream read at once, not at the next chunk.
-            let chunk_res = tokio::select! {
-                biased;
-                _ = tx.closed() => {
-                    client_gone = true;
-                    break;
-                }
-                next = upstream_stream.next() => next,
-            };
-            let Some(chunk_res) = chunk_res else {
-                break;
-            };
-            match chunk_res {
-                Ok(chunk) => {
-                    if ttft_ms.is_none() && !chunk.is_empty() {
-                        ttft_ms = Some(start.elapsed().as_millis() as u64);
-                    }
-                    total_bytes += chunk.len();
-                    if !is_binary
-                        && (capture_enabled || needs_post_body)
-                        && captured_resp.len() < MAX_CAPTURE_BYTES
-                    {
-                        let take = (MAX_CAPTURE_BYTES - captured_resp.len()).min(chunk.len());
-                        captured_resp.extend_from_slice(&chunk[..take]);
-                    }
-                    tokio::select! {
-                        biased;
-                        _ = tx.closed() => {
-                            client_gone = true;
-                            break;
-                        }
-                        sent = tx.send(Ok(chunk)) => {
-                            if sent.is_err() {
-                                client_gone = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    stream_err = Some(format!("upstream stream error: {e}"));
-                    let _ = tx
-                        .send(Err(std::io::Error::other(e)))
-                        .await;
-                    break;
-                }
-            }
-        }
-
-        let total_ms = start.elapsed().as_millis() as u64;
-        let resp_preview = if capture_enabled || needs_post_body {
-            if is_binary {
-                format!("<binary {ct_owned}, {total_bytes} bytes>")
-            } else {
-                String::from_utf8_lossy(&captured_resp).to_string()
-            }
-        } else {
-            String::new()
-        };
-
-        // An aborted transfer is a client cancellation, not a clean upstream result.
-        let logged_status = if client_gone {
-            499
-        } else if stream_err.is_some() && total_bytes == 0 {
-            502
-        } else {
-            status_u16
-        };
-
-        state_bg
-            .interceptor
-            .post_response(
-                &rctx,
-                &decision,
-                logged_status,
-                if !resp_preview.is_empty() {
-                    Some(&resp_preview)
-                } else {
-                    None
-                },
-            )
-            .await;
-
-        let body_cap = if capture_enabled {
-            Some(BodyCapture {
-                request_id: req_id.clone(),
-                ts: ts.clone(),
-                client_name: client.name.clone(),
-                endpoint: endpoint_owned.clone(),
-                requested_model: requested_model.clone(),
-                upstream_model: decision.upstream_model.clone(),
-                raw_request: raw_sum,
-                rewritten_request: req_sum,
-                raw_response: resp_preview,
-                status: logged_status,
-                ttft_ms,
-                total_ms,
-            })
-        } else {
-            None
-        };
-
-        let final_error = if client_gone {
-            Some("client_disconnected".to_string())
-        } else {
-            stream_err.or_else(|| {
-                if status_u16 >= 400 {
-                    Some(format!("HTTP {status_u16}"))
-                } else {
-                    None
-                }
-            })
-        };
-
-        state_bg.telemetry.record_request(
-            &RequestLogEntry {
-                id: 0,
-                ts,
-                request_id: req_id,
-                client_name: client.name,
-                endpoint: endpoint_owned,
-                requested_model,
-                backend_id: decision.backend_id,
-                backend_name: decision.backend_name,
-                upstream_model: decision.upstream_model,
-                voice_in: None,
-                voice_out: None,
-                stream: is_sse,
-                status: logged_status,
-                ttft_ms,
-                total_ms,
-                prompt_tokens: None,
-                completion_tokens: None,
-                error: final_error,
-                has_body: body_cap.is_some(),
-            },
-            body_cap,
-        );
-    });
-
-    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
-    let mut out = Response::new(Body::from_stream(stream));
-    *out.status_mut() = status;
-    copy_safe_upstream_headers(&upstream_headers, out.headers_mut());
-    out
+    spawn_stream_pump(
+        &state,
+        resp.bytes_stream(),
+        slot,
+        stream_guard,
+        PumpCfg {
+            channel_cap: 32,
+            start,
+            status,
+            status_u16,
+            is_binary,
+            content_type,
+            parse_sse_usage: false,
+            capture_enabled,
+            needs_post_body,
+            upstream_headers,
+            ts,
+            req_id,
+            client_name: client.name,
+            endpoint: endpoint_path.to_string(),
+            requested_model,
+            backend_id: decision.backend_id.clone(),
+            backend_name: decision.backend_name.clone(),
+            upstream_model: decision.upstream_model.clone(),
+            voice_in: None,
+            voice_out: None,
+            stream_flag: is_sse,
+            raw_request: raw_sum,
+            rewritten_request: req_sum,
+            post: Some(Box::new((rctx, decision))),
+        },
+    )
 }
 
 pub async fn handle_chat_completions(
@@ -2129,11 +2084,7 @@ pub async fn handle_videos_status(
             let status_u16 = resp.status().as_u16();
             let status = StatusCode::from_u16(status_u16).unwrap_or(StatusCode::BAD_GATEWAY);
             let hdrs = resp.headers().clone();
-            let mut upstream_stream = resp.bytes_stream();
-            let tel = state.telemetry.clone();
             let stream_guard = StreamGuard::new(&state);
-            let b_name = b.name.clone();
-            let b_id = b.id.clone();
 
             // One permit per pump bounds how many tasks a wedged backend can pin at once.
             let Some(slot) = take_stream_slot(&state) else {
@@ -2148,101 +2099,62 @@ pub async fn handle_videos_status(
                 );
             };
 
-            let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
-            tokio::spawn(async move {
-                let _guard = stream_guard;
-                let _slot = slot;
-                let mut stream_err: Option<String> = None;
-                let mut total_bytes = 0usize;
-                let mut client_gone = false;
-                loop {
-                    // A client that went away must stop the upstream read at once, not at the next chunk.
-                    let chunk_res = tokio::select! {
-                        biased;
-                        _ = tx.closed() => {
-                            client_gone = true;
-                            break;
-                        }
-                        next = upstream_stream.next() => next,
-                    };
-                    let Some(chunk_res) = chunk_res else {
-                        break;
-                    };
-                    match chunk_res {
-                        Ok(chunk) => {
-                            total_bytes += chunk.len();
-                            tokio::select! {
-                                biased;
-                                _ = tx.closed() => {
-                                    client_gone = true;
-                                    break;
-                                }
-                                sent = tx.send(Ok(chunk)) => {
-                                    if sent.is_err() {
-                                        client_gone = true;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            stream_err = Some(format!("upstream stream error: {e}"));
-                            let _ = tx
-                                .send(Err(std::io::Error::other(e)))
-                                .await;
-                            break;
-                        }
-                    }
-                }
-                // An aborted transfer is a client cancellation, not a clean upstream result.
-                let logged_status = if client_gone {
-                    499
-                } else if stream_err.is_some() && total_bytes == 0 {
-                    502
-                } else {
-                    status_u16
-                };
-                tel.record_request(
-                    &RequestLogEntry {
-                        id: 0,
-                        ts,
-                        request_id: req_id,
-                        client_name: client.name,
-                        endpoint: endpoint.to_string(),
-                        requested_model: job_id,
-                        backend_id: b_id,
-                        backend_name: b_name,
-                        upstream_model: String::new(),
-                        voice_in: None,
-                        voice_out: None,
-                        stream: false,
-                        status: logged_status,
-                        ttft_ms: None,
-                        total_ms: start.elapsed().as_millis() as u64,
-                        prompt_tokens: None,
-                        completion_tokens: None,
-                        error: if client_gone {
-                            Some("client_disconnected".to_string())
-                        } else {
-                            stream_err.or_else(|| {
-                                if status_u16 >= 400 {
-                                    Some(format!("HTTP {status_u16}"))
-                                } else {
-                                    None
-                                }
-                            })
-                        },
-                        has_body: false,
-                    },
-                    None,
-                );
-            });
+            // Video status has no router decision; build the seam context from the job's backend.
+            let post = Box::new((
+                RouteRequestContext {
+                    request_id: req_id.clone(),
+                    client_id: client.id.clone(),
+                    client_name: client.name.clone(),
+                    endpoint: endpoint.to_string(),
+                    requested_model: job_id.clone(),
+                    requested_voice: None,
+                    headers: HashMap::new(),
+                    payload_preview: None,
+                },
+                RouteDecision {
+                    backend_id: b.id.clone(),
+                    backend_name: b.name.clone(),
+                    backend_base_url: b.base_url.clone(),
+                    backend_api_key: b.api_key.clone(),
+                    upstream_model: String::new(),
+                    upstream_voice: None,
+                    param_overrides: Value::Null,
+                    resolver_note: None,
+                },
+            ));
 
-            let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
-            let mut out = Response::new(Body::from_stream(stream));
-            *out.status_mut() = status;
-            copy_safe_upstream_headers(&hdrs, out.headers_mut());
-            out
+            spawn_stream_pump(
+                &state,
+                resp.bytes_stream(),
+                slot,
+                stream_guard,
+                PumpCfg {
+                    channel_cap: 16,
+                    start,
+                    status,
+                    status_u16,
+                    is_binary: false,
+                    content_type: String::new(),
+                    parse_sse_usage: false,
+                    capture_enabled: false,
+                    needs_post_body: state.interceptor.needs_body(),
+                    upstream_headers: hdrs,
+                    ts,
+                    req_id,
+                    client_name: client.name,
+                    endpoint: endpoint.to_string(),
+                    requested_model: job_id,
+                    backend_id: b.id,
+                    backend_name: b.name,
+                    upstream_model: String::new(),
+                    voice_in: None,
+                    voice_out: None,
+                    stream_flag: false,
+                    raw_request: String::new(),
+                    rewritten_request: String::new(),
+                    post: Some(post),
+                },
+            )
         }
         Err(e) => {
             let msg = format!("upstream error: {e}");
