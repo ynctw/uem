@@ -333,12 +333,14 @@ fn normalize_owu_model_form(item: &Value, id: &str) -> Value {
         )
     };
     // `/import` keys each record by `id`. Items whose `info` object lost `id` or `name` import
-    // as anonymous models, so re-add both on every path.
+    // as anonymous models, so re-add both on every path. A name stored in `info` wins; an outer
+    // display name covers `info` objects that carry only params and meta.
     let name = form
         .get("name")
         .and_then(|v| v.as_str())
-        .unwrap_or(id)
-        .to_string();
+        .map(str::to_string)
+        .or_else(|| item.get("name").and_then(|v| v.as_str()).map(str::to_string))
+        .unwrap_or_else(|| id.to_string());
     form["id"] = json!(id);
     form["name"] = json!(name);
     form

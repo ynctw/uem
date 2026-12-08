@@ -1956,8 +1956,8 @@ mod tests {
         assert!(db.lookup_video_job("vid-b").is_none());
 
         // The age purge deletes only rows older than the cutoff.
-        db.record_video_job("vid-old", "gone", "gone");
-        db.record_video_job("vid-new", "gone", "gone");
+        db.record_video_job("vid-old", "gone", &client.id);
+        db.record_video_job("vid-new", "gone", &client.id);
         {
             let conn = db.lock_conn().unwrap();
             conn.execute(
