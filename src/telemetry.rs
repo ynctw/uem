@@ -245,8 +245,8 @@ impl TelemetryStore {
         let (writer_tx, writer_rx) = mpsc::sync_channel::<WriterCmd>(4096);
         let writer_conn = scratch_conn.clone();
         let max_bodies = scratch_max_bodies.max(1) as i64;
-        // A budget below 1 MiB would reject every capture, so keep a floor.
-        let max_body_bytes = scratch_max_body_bytes.max(1024 * 1024) as i64;
+        // The real floor lives in `Config::from_env` (1..=4096 MiB). Tests use small budgets.
+        let max_body_bytes = scratch_max_body_bytes.max(1) as i64;
         let failed_writes = Arc::new(AtomicU64::new(0));
         let body_bytes = Arc::new(AtomicI64::new(0));
 
@@ -492,10 +492,10 @@ impl TelemetryStore {
             return vec![];
         };
         let sql = if client.is_some() {
-            "SELECT id, ts, request_id, client_name, endpoint, requested_model, backend_id, backend_name, upstream_model, voice_in, voice_out, stream, status, ttft_ms, total_ms, prompt_tokens, completion_tokens, error, has_body
+            "SELECT id, ts, request_id, client_name, endpoint, requested_model, backend_id, upstream_model, voice_in, voice_out, stream, status, ttft_ms, total_ms, prompt_tokens, completion_tokens, error, has_body, backend_name
              FROM request_logs WHERE client_name = ?1 ORDER BY id DESC LIMIT ?2"
         } else {
-            "SELECT id, ts, request_id, client_name, endpoint, requested_model, backend_id, backend_name, upstream_model, voice_in, voice_out, stream, status, ttft_ms, total_ms, prompt_tokens, completion_tokens, error, has_body
+            "SELECT id, ts, request_id, client_name, endpoint, requested_model, backend_id, upstream_model, voice_in, voice_out, stream, status, ttft_ms, total_ms, prompt_tokens, completion_tokens, error, has_body, backend_name
              FROM request_logs ORDER BY id DESC LIMIT ?1"
         };
         let Ok(mut stmt) = conn.prepare(sql) else {
@@ -611,7 +611,7 @@ impl TelemetryStore {
                     .map_err(|_| "scratch db lock poisoned".to_string())?;
                 let mut rstmt = conn
                     .prepare(
-                        "SELECT id, ts, request_id, client_name, endpoint, requested_model, backend_id, backend_name, upstream_model, voice_in, voice_out, stream, status, ttft_ms, total_ms, prompt_tokens, completion_tokens, error, has_body
+                        "SELECT id, ts, request_id, client_name, endpoint, requested_model, backend_id, upstream_model, voice_in, voice_out, stream, status, ttft_ms, total_ms, prompt_tokens, completion_tokens, error, has_body, backend_name
                          FROM request_logs WHERE flushed = 0 AND id > ?1 ORDER BY id ASC LIMIT ?2",
                     )
                     .map_err(|e| e.to_string())?;
@@ -1236,7 +1236,18 @@ mod tests {
         store.set_model_context_gauge("basalt-5090", "Qwen3.8-Flash-Next-Q6_K", 262144);
 
         let rep = store.flush_and_archive(30).unwrap();
-        assert_eq!(rep.flushed_requests, 1);
+        assert_eq!(
+            store.failed_writes.load(Ordering::Relaxed),
+            0,
+            "scratch writes rejected: {}",
+            scratch_row_count(&store)
+        );
+        assert_eq!(
+            rep.flushed_requests,
+            1,
+            "request_logs rows: {}",
+            scratch_row_count(&store)
+        );
         assert!(logs.join("requests-2026-12-08.jsonl").exists());
 
         // Extreme archive_after_days must never panic or wrap
@@ -1318,6 +1329,19 @@ mod tests {
         }
     }
 
+    /// Row count in `request_logs`, for a failure message that names the real cause.
+    fn scratch_row_count(store: &TelemetryStore) -> i64 {
+        store
+            .scratch_conn
+            .lock()
+            .ok()
+            .and_then(|c| {
+                c.query_row("SELECT COUNT(*) FROM request_logs", [], |r| r.get::<_, i64>(0))
+                    .ok()
+            })
+            .unwrap_or(-1)
+    }
+
     /// The byte budget must hold on its own: oversized captures go, newest first, before the file
     /// system returns `SQLITE_FULL`.
     #[test]
@@ -1334,6 +1358,11 @@ mod tests {
         store.drain_pending_writes();
 
         let held = store.body_bytes.load(Ordering::Relaxed);
+        assert_eq!(
+            store.failed_writes.load(Ordering::Relaxed),
+            0,
+            "scratch writes rejected, held {held} bytes"
+        );
         assert!(held > 0, "budgeted store holds nothing");
         assert!(
             held <= budget,
@@ -1398,7 +1427,13 @@ mod tests {
         store.drain_pending_writes();
 
         let rep = store.flush_and_archive(30).unwrap();
-        assert_eq!(rep.flushed_requests, n);
+        assert_eq!(
+            rep.flushed_requests,
+            n,
+            "request_logs rows: {}, failed writes: {}",
+            scratch_row_count(&store),
+            store.failed_writes.load(Ordering::Relaxed)
+        );
         let again = store.flush_and_archive(30).unwrap();
         assert_eq!(again.flushed_requests, 0);
         let log = base.join("logs").join("requests-2026-12-09.jsonl");
