@@ -111,6 +111,40 @@ fn find_discovered_for_upstream<'a>(
     fallback
 }
 
+/// Why a voice alias is not usable for this caller.
+enum VoiceDeny {
+    /// The alias pins a backend that is disabled or missing.
+    BackendOffline,
+    /// No exposure of this client reaches the alias backend and upstream model.
+    NotExposed,
+}
+
+/// The single rule for voice alias access. `reachable` is `None` for a client with
+/// `allow_all_models`, otherwise the `(backend_id, upstream_model)` pairs that client can reach. An
+/// empty `upstream_model` in a pair means every model on that backend. Both the router and
+/// `GET /v1/audio/voices` call this, so the voice list never shows a voice the caller cannot use.
+fn voice_access(
+    snap: &ConfigSnapshot,
+    reachable: Option<&[(String, String)]>,
+    va: &crate::db::VoiceAlias,
+) -> Result<(), VoiceDeny> {
+    if find_enabled_backend(snap, &va.backend_id).is_none() {
+        return Err(VoiceDeny::BackendOffline);
+    }
+    let Some(pairs) = reachable else {
+        return Ok(());
+    };
+    let va_model = va.upstream_model.as_deref().filter(|s| !s.trim().is_empty());
+    let allowed = pairs.iter().any(|(bid, um)| {
+        *bid == va.backend_id && (um.is_empty() || va_model.map(|vm| vm == um).unwrap_or(true))
+    });
+    if allowed {
+        Ok(())
+    } else {
+        Err(VoiceDeny::NotExposed)
+    }
+}
+
 #[async_trait]
 impl RouteResolver for DeterministicRouteResolver {
     async fn resolve(&self, ctx: &RouteRequestContext) -> Result<RouteDecision, RouteError> {
@@ -148,12 +182,13 @@ impl RouteResolver for DeterministicRouteResolver {
             .get(&ctx.requested_model)
             .and_then(|&i| snap.model_aliases.get(i));
 
+        // Match the alias without the enabled filter: a disabled backend must report
+        // `BackendOffline`, not fall through to the model target and forward the alias name.
         let matched_voice_alias = if ctx.endpoint == "/v1/audio/speech" {
             ctx.requested_voice.as_ref().and_then(|v| {
                 snap.voice_aliases_by_name
                     .get(v)
                     .and_then(|&i| snap.voice_aliases.get(i))
-                    .filter(|va| find_enabled_backend(&snap, &va.backend_id).is_some())
             })
         } else {
             None
@@ -191,24 +226,32 @@ impl RouteResolver for DeterministicRouteResolver {
                 .map(|(b, d)| (b.id.clone(), d.upstream_id.clone()))
         };
 
+        // Voice alias access uses the shared predicate, so the router and `GET /v1/audio/voices`
+        // apply one rule.
+        let reachable: Option<Vec<(String, String)>> = if client_allow_all {
+            None
+        } else {
+            Some(model_target.iter().cloned().collect())
+        };
+        if let Some(va) = matched_voice_alias {
+            if let Err(deny) = voice_access(&snap, reachable.as_deref(), va) {
+                return Err(match deny {
+                    VoiceDeny::BackendOffline => RouteError::BackendOffline(format!(
+                        "voice alias '{}' targets a disabled or missing backend",
+                        va.alias_name
+                    )),
+                    VoiceDeny::NotExposed => RouteError::Forbidden(format!(
+                        "voice alias '{}' targets a backend or model not exposed to client '{}'",
+                        va.alias_name, client_name
+                    )),
+                });
+            }
+        }
+
         // For /v1/audio/speech, honor voice alias backend pinning while respecting client isolation & model aliasing
         let (backend_id, upstream_model) = if ctx.endpoint == "/v1/audio/speech" {
             if let Some(va) = matched_voice_alias {
                 let va_model = va.upstream_model.as_deref().filter(|s| !s.trim().is_empty());
-                if !client_allow_all {
-                    let allowed_for_voice = model_target
-                        .as_ref()
-                        .map(|(bid, um)| {
-                            bid == &va.backend_id && va_model.map(|vm| vm == um).unwrap_or(true)
-                        })
-                        .unwrap_or(false);
-                    if !allowed_for_voice {
-                        return Err(RouteError::Forbidden(format!(
-                            "voice alias '{}' targets a backend or model not exposed to client '{}'",
-                            va.alias_name, client_name
-                        )));
-                    }
-                }
                 let um = va_model
                     .map(str::to_string)
                     .or_else(|| model_target.as_ref().map(|(_, m)| m.clone()))
@@ -676,10 +719,12 @@ pub async fn handle_list_voices(
         .map(|b| b.id.as_str())
         .collect();
 
-    let allowed_backend_ids: Option<HashSet<&str>> = if client.allow_all_models {
+    // The same `(backend_id, upstream_model)` pairs the router uses for voice access. An empty
+    // `upstream_model` means every model on that backend.
+    let reachable: Option<Vec<(String, String)>> = if client.allow_all_models {
         None
     } else {
-        let mut set = HashSet::new();
+        let mut pairs: Vec<(String, String)> = Vec::new();
         for ex in snap
             .exposures
             .iter()
@@ -687,7 +732,7 @@ pub async fn handle_list_voices(
         {
             if let Some(ref bid) = ex.backend_id {
                 if enabled_tts_ids.contains(bid.as_str()) {
-                    set.insert(bid.as_str());
+                    pairs.push((bid.clone(), ex.upstream_model.clone().unwrap_or_default()));
                 }
             } else if let Some(a) = snap
                 .model_aliases_by_name
@@ -695,33 +740,36 @@ pub async fn handle_list_voices(
                 .and_then(|&i| snap.model_aliases.get(i))
             {
                 if enabled_tts_ids.contains(a.backend_id.as_str()) {
-                    set.insert(a.backend_id.as_str());
+                    pairs.push((a.backend_id.clone(), a.upstream_model.clone()));
                 }
-            } else if let Some((b, _)) = find_discovered_for_upstream(&snap, &ex.model_name) {
+            } else if let Some((b, d)) = find_discovered_for_upstream(&snap, &ex.model_name) {
                 if enabled_tts_ids.contains(b.id.as_str()) {
-                    set.insert(b.id.as_str());
+                    pairs.push((b.id.clone(), d.upstream_id.clone()));
                 }
             }
         }
-        Some(set)
+        Some(pairs)
     };
 
     let backend_allowed = |bid: &str| {
         enabled_tts_ids.contains(bid)
-            && allowed_backend_ids
+            && reachable
                 .as_ref()
-                .map(|s| s.contains(bid))
+                .map(|pairs| pairs.iter().any(|(b, _)| b == bid))
                 .unwrap_or(true)
     };
 
     let mut voices: Vec<Value> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
-    for va in snap
-        .voice_aliases
-        .iter()
-        .filter(|v| v.enabled && backend_allowed(&v.backend_id))
-    {
+    for va in snap.voice_aliases.iter().filter(|v| v.enabled) {
+        if !backend_allowed(&va.backend_id) {
+            continue;
+        }
+        // A voice the caller cannot use must not appear in this list.
+        if voice_access(&snap, reachable.as_deref(), va).is_err() {
+            continue;
+        }
         voices.push(json!({
             "id": va.alias_name,
             "name": va.alias_name,
@@ -1857,7 +1905,7 @@ pub async fn handle_videos_status(
             client.name,
             endpoint,
             job_id,
-            crate::telemetry::UNROUTED.into(),
+            crate::telemetry::UNROUTED,
             crate::telemetry::UNROUTED,
             String::new(),
             None,
@@ -2081,6 +2129,68 @@ mod tests {
         })
         .unwrap();
 
+        // A second model on the allowed backend, with its own pinned voice.
+        db.upsert_model_alias(ModelAlias {
+            id: String::new(),
+            alias_name: "tts-other".into(),
+            backend_id: b_tts_allowed.id.clone(),
+            upstream_model: "kokoro-v2".into(),
+            modality: "tts".into(),
+            default_params: json!({}),
+            input_modalities: vec!["text".into()],
+            output_modalities: vec!["audio".into()],
+            supported_parameters: vec![],
+            context_override: None,
+            enabled: true,
+        })
+        .unwrap();
+        db.upsert_voice_alias(VoiceAlias {
+            id: String::new(),
+            alias_name: "v2-voice".into(),
+            backend_id: b_tts_allowed.id.clone(),
+            upstream_model: Some("kokoro-v2".into()),
+            upstream_voice: "bf_mid".into(),
+            enabled: true,
+        })
+        .unwrap();
+
+        // A voice on a disabled backend must report `BackendOffline`, not fall through.
+        let b_tts_disabled = db
+            .upsert_backend(
+                None,
+                "dead-tts".into(),
+                "tts".into(),
+                "http://127.0.0.1:8882".into(),
+                None,
+                false,
+                false,
+                vec![],
+            )
+            .unwrap();
+        db.upsert_model_alias(ModelAlias {
+            id: String::new(),
+            alias_name: "tts-dead".into(),
+            backend_id: b_tts_disabled.id.clone(),
+            upstream_model: "dead-v1".into(),
+            modality: "tts".into(),
+            default_params: json!({}),
+            input_modalities: vec!["text".into()],
+            output_modalities: vec!["audio".into()],
+            supported_parameters: vec![],
+            context_override: None,
+            enabled: true,
+        })
+        .unwrap();
+        db.upsert_voice_alias(VoiceAlias {
+            id: String::new(),
+            alias_name: "dead-voice".into(),
+            backend_id: b_tts_disabled.id.clone(),
+            upstream_model: None,
+            upstream_voice: "df_old".into(),
+            enabled: true,
+        })
+        .unwrap();
+
         let client = db
             .upsert_client(ClientProfile {
                 id: String::new(),
@@ -2108,6 +2218,22 @@ mod tests {
             enabled: true,
         })
         .unwrap();
+        for model in ["tts-other", "tts-dead"] {
+            db.upsert_client_exposure(ClientModelExposure {
+                id: String::new(),
+                client_id: client.id.clone(),
+                model_name: model.into(),
+                backend_id: None,
+                upstream_model: None,
+                input_modalities: vec!["text".into()],
+                output_modalities: vec!["audio".into()],
+                supported_parameters: vec![],
+                context_override: None,
+                param_overrides: json!({}),
+                enabled: true,
+            })
+            .unwrap();
+        }
 
         let resolver = DeterministicRouteResolver { db: db.clone() };
 
@@ -2142,6 +2268,75 @@ mod tests {
             })
             .await;
         assert!(matches!(denied, Err(RouteError::Forbidden(_))));
+
+        // A voice pinned to the model the caller asked for resolves on the same backend.
+        let v2_ok = resolver
+            .resolve(&RouteRequestContext {
+                request_id: "r3".into(),
+                client_id: client.id.clone(),
+                client_name: client.name.clone(),
+                endpoint: "/v1/audio/speech".into(),
+                requested_model: "tts-other".into(),
+                requested_voice: Some("v2-voice".into()),
+                headers: HashMap::new(),
+                payload_preview: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(v2_ok.upstream_model, "kokoro-v2");
+        assert_eq!(v2_ok.upstream_voice.as_deref(), Some("bf_mid"));
+
+        // The same voice is not reachable through another exposed model of that backend.
+        let cross = resolver
+            .resolve(&RouteRequestContext {
+                request_id: "r4".into(),
+                client_id: client.id.clone(),
+                client_name: client.name.clone(),
+                endpoint: "/v1/audio/speech".into(),
+                requested_model: "tts-fast".into(),
+                requested_voice: Some("v2-voice".into()),
+                headers: HashMap::new(),
+                payload_preview: None,
+            })
+            .await;
+        assert!(matches!(cross, Err(RouteError::Forbidden(_))));
+
+        // A voice on a disabled backend reports `BackendOffline`, not a forwarded alias name.
+        let offline = resolver
+            .resolve(&RouteRequestContext {
+                request_id: "r5".into(),
+                client_id: client.id.clone(),
+                client_name: client.name.clone(),
+                endpoint: "/v1/audio/speech".into(),
+                requested_model: "tts-dead".into(),
+                requested_voice: Some("dead-voice".into()),
+                headers: HashMap::new(),
+                payload_preview: None,
+            })
+            .await;
+        assert!(matches!(offline, Err(RouteError::BackendOffline(_))));
+
+        // `GET /v1/audio/voices` applies the same predicate, so it never lists an unusable voice.
+        let snap = db.snapshot();
+        let voice = |name: &str| {
+            snap.voice_aliases_by_name
+                .get(name)
+                .and_then(|&i| snap.voice_aliases.get(i))
+                .unwrap_or_else(|| panic!("no voice alias '{name}'"))
+        };
+        let on_kokoro_v1 = [(b_tts_allowed.id.clone(), "kokoro-v1".to_string())];
+        let on_kokoro_v2 = [(b_tts_allowed.id.clone(), "kokoro-v2".to_string())];
+        assert!(voice_access(&snap, None, voice("narrator")).is_ok());
+        assert!(voice_access(&snap, Some(&on_kokoro_v1), voice("narrator")).is_ok());
+        assert!(matches!(
+            voice_access(&snap, Some(&on_kokoro_v1), voice("v2-voice")),
+            Err(VoiceDeny::NotExposed)
+        ));
+        assert!(voice_access(&snap, Some(&on_kokoro_v2), voice("v2-voice")).is_ok());
+        assert!(matches!(
+            voice_access(&snap, None, voice("dead-voice")),
+            Err(VoiceDeny::BackendOffline)
+        ));
 
         let _ = std::fs::remove_dir_all(&base);
     }

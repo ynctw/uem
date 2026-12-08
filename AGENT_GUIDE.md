@@ -145,3 +145,13 @@ The Prometheus surface reports the state of the scratch pipeline:
 UEM logs a failed write at most once per 60 seconds and counts every failure. Flush reads the
 unflushed rows in batches of 2,000 and moves at most 200,000 rows per run. A failed flush retries
 after 60 seconds instead of waiting for a whole interval.
+
+## Voice access rule
+
+`GET /v1/audio/voices` and `POST /v1/audio/speech` apply one rule to a voice alias:
+
+- The alias backend must be enabled. Otherwise `/v1/audio/speech` returns `502`, and the alias does
+  not appear in the voice list. UEM never forwards an alias name to another backend in that case.
+- A client without `allow_all_models` must have an exposure that reaches the alias backend, and the
+  alias `upstream_model` when the alias sets one. Otherwise `/v1/audio/speech` returns `403`, and the
+  alias does not appear in the voice list.
