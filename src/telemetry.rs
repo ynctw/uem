@@ -615,7 +615,7 @@ impl TelemetryStore {
                          FROM request_logs WHERE flushed = 0 AND id > ?1 ORDER BY id ASC LIMIT ?2",
                     )
                     .map_err(|e| e.to_string())?;
-                rstmt
+                let rows: Vec<RequestLogEntry> = rstmt
                     .query_map(params![cursor, FLUSH_BATCH as i64], |r| {
                         Ok(RequestLogEntry {
                             id: r.get(0)?,
@@ -641,7 +641,8 @@ impl TelemetryStore {
                     })
                     .map_err(|e| e.to_string())?
                     .filter_map(Result::ok)
-                    .collect()
+                    .collect();
+                rows
             };
             let Some(last_id) = reqs.last().map(|r| r.id) else {
                 break;
@@ -709,7 +710,7 @@ impl TelemetryStore {
                 let mut astmt = conn
                     .prepare("SELECT id, ts, category, actor, message FROM audit_logs WHERE flushed = 0 AND id > ?1 ORDER BY id ASC LIMIT ?2")
                     .map_err(|e| e.to_string())?;
-                astmt
+                let rows: Vec<AuditLogEntry> = astmt
                     .query_map(params![cursor, FLUSH_BATCH as i64], |r| {
                         Ok(AuditLogEntry {
                             id: r.get(0)?,
@@ -721,7 +722,8 @@ impl TelemetryStore {
                     })
                     .map_err(|e| e.to_string())?
                     .filter_map(Result::ok)
-                    .collect()
+                    .collect();
+                rows
             };
             let Some(last_id) = audits.last().map(|a| a.id) else {
                 break;
@@ -1014,10 +1016,12 @@ fn evict_oldest_bodies(
             Ok(s) => s,
             Err(e) => return Err(format!("select oldest bodies: {e}")),
         };
-        match stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))) {
+        let fetched = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)));
+        let rows: Vec<(i64, i64)> = match fetched {
             Ok(rows) => rows.filter_map(Result::ok).collect(),
             Err(e) => return Err(format!("read oldest bodies: {e}")),
-        }
+        };
+        rows
     };
     let mut freed = 0i64;
     let mut cutoff = 0i64;
