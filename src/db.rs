@@ -915,7 +915,13 @@ impl ConfigDb {
         enabled: bool,
         manual_voices: Vec<String>,
     ) -> Result<Backend, String> {
-        let clean_url = base_url.trim_end_matches('/').to_string();
+        if name.trim().is_empty() {
+            return Err("backend name cannot be empty".to_string());
+        }
+        let clean_url = base_url.trim().trim_end_matches('/').to_string();
+        if !clean_url.starts_with("http://") && !clean_url.starts_with("https://") {
+            return Err("backend base_url must start with http:// or https://".to_string());
+        }
         let voices_json = serde_json::to_string(&manual_voices).map_err(|e| e.to_string())?;
         let key_opt = if clear_api_key {
             None
@@ -1131,6 +1137,14 @@ impl ConfigDb {
     }
 
     pub fn upsert_model_alias(&self, mut a: ModelAlias) -> Result<ModelAlias, String> {
+        if a.alias_name.trim().is_empty() || a.backend_id.trim().is_empty() || a.upstream_model.trim().is_empty() {
+            return Err("alias_name, backend_id, and upstream_model are required".to_string());
+        }
+        if a.default_params.is_null() {
+            a.default_params = json!({});
+        } else if !a.default_params.is_object() {
+            return Err("default_params must be a JSON object".to_string());
+        }
         {
             let conn = self.lock_conn()?;
             let existing_id: Option<String> = if !a.id.is_empty() {
@@ -1246,6 +1260,15 @@ impl ConfigDb {
     }
 
     pub fn upsert_voice_alias(&self, mut v: VoiceAlias) -> Result<VoiceAlias, String> {
+        if v.alias_name.trim().is_empty() || v.backend_id.trim().is_empty() || v.upstream_voice.trim().is_empty() {
+            return Err("alias_name, backend_id, and upstream_voice are required".to_string());
+        }
+        v.upstream_model = v
+            .upstream_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         {
             let conn = self.lock_conn()?;
             let existing_id: Option<String> = if !v.id.is_empty() {
@@ -1340,6 +1363,14 @@ impl ConfigDb {
     }
 
     pub fn upsert_client(&self, mut c: ClientProfile) -> Result<ClientProfile, String> {
+        if c.name.trim().is_empty() {
+            return Err("client name cannot be empty".to_string());
+        }
+        if c.default_params.is_null() {
+            c.default_params = json!({});
+        } else if !c.default_params.is_object() {
+            return Err("default_params must be a JSON object".to_string());
+        }
         {
             let conn = self.lock_conn()?;
             let existing: Option<(String, String, Option<String>)> = if !c.id.is_empty() {
@@ -1484,6 +1515,29 @@ impl ConfigDb {
         &self,
         mut ex: ClientModelExposure,
     ) -> Result<ClientModelExposure, String> {
+        if ex.client_id.trim().is_empty() || ex.model_name.trim().is_empty() {
+            return Err("client_id and model_name are required".to_string());
+        }
+        ex.backend_id = ex
+            .backend_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        ex.upstream_model = ex
+            .upstream_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if ex.backend_id.is_some() != ex.upstream_model.is_some() {
+            return Err("backend_id and upstream_model must both be set or both be omitted".to_string());
+        }
+        if ex.param_overrides.is_null() {
+            ex.param_overrides = json!({});
+        } else if !ex.param_overrides.is_object() {
+            return Err("param_overrides must be a JSON object".to_string());
+        }
         {
             let conn = self.lock_conn()?;
             let existing_id: Option<String> = if !ex.id.is_empty() {

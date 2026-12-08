@@ -31,11 +31,13 @@ pub async fn sync_open_webui(
 
     let targets = collect_sync_targets(db, &cfg);
     if targets.is_empty() {
+        let msg = "no models with known context_length to sync".to_string();
+        db.update_owu_sync_status(&msg);
         return Ok(OwuSyncResult {
             synced_count: 0,
             skipped_count: 0,
             updated_models: vec![],
-            message: "no models with known context_length to sync".to_string(),
+            message: msg,
         });
     }
 

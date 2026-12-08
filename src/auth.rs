@@ -89,14 +89,13 @@ pub fn verify_session(token: &str, secret: &str, now_unix: i64) -> Option<String
 }
 
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
+    let ha = Sha256::digest(a);
+    let hb = Sha256::digest(b);
     let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
+    for (&x, &y) in ha.iter().zip(hb.iter()) {
         diff |= x ^ y;
     }
-    diff == 0
+    diff == 0 && a.len() == b.len()
 }
 
 pub fn extract_bearer(headers: &axum::http::HeaderMap) -> Option<String> {

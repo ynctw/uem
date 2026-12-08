@@ -530,19 +530,27 @@ impl TelemetryStore {
                     .append(true)
                     .open(&p)
                     .map_err(|e| e.to_string())?;
-                for r in rows {
+                for r in &rows {
                     if let Ok(line) = serde_json::to_string(r) {
                         writeln!(f, "{line}").map_err(|e| e.to_string())?;
                     }
                 }
-                let _ = f.sync_data();
+                f.sync_data().map_err(|e| e.to_string())?;
+                let conn = self
+                    .scratch_conn
+                    .lock()
+                    .map_err(|_| "scratch db lock poisoned".to_string())?;
+                let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+                for r in &rows {
+                    tx.execute(
+                        "UPDATE request_logs SET flushed = 1 WHERE id = ?1",
+                        params![r.id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                tx.commit().map_err(|e| e.to_string())?;
             }
-            let max_id = reqs.last().unwrap().id;
             if let Ok(conn) = self.scratch_conn.lock() {
-                let _ = conn.execute(
-                    "UPDATE request_logs SET flushed = 1 WHERE id <= ?1",
-                    params![max_id],
-                );
                 let _ = conn.execute(
                     "DELETE FROM request_logs WHERE flushed = 1 AND id <= (
                         SELECT id FROM request_logs ORDER BY id DESC LIMIT 1 OFFSET 10000
@@ -565,19 +573,27 @@ impl TelemetryStore {
                     .append(true)
                     .open(&p)
                     .map_err(|e| e.to_string())?;
-                for a in rows {
+                for a in &rows {
                     if let Ok(line) = serde_json::to_string(a) {
                         writeln!(f, "{line}").map_err(|e| e.to_string())?;
                     }
                 }
-                let _ = f.sync_data();
+                f.sync_data().map_err(|e| e.to_string())?;
+                let conn = self
+                    .scratch_conn
+                    .lock()
+                    .map_err(|_| "scratch db lock poisoned".to_string())?;
+                let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+                for a in &rows {
+                    tx.execute(
+                        "UPDATE audit_logs SET flushed = 1 WHERE id = ?1",
+                        params![a.id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                tx.commit().map_err(|e| e.to_string())?;
             }
-            let max_id = audits.last().unwrap().id;
             if let Ok(conn) = self.scratch_conn.lock() {
-                let _ = conn.execute(
-                    "UPDATE audit_logs SET flushed = 1 WHERE id <= ?1",
-                    params![max_id],
-                );
                 let _ = conn.execute(
                     "DELETE FROM audit_logs WHERE flushed = 1 AND id <= (
                         SELECT id FROM audit_logs ORDER BY id DESC LIMIT 1 OFFSET 5000
@@ -605,8 +621,9 @@ impl TelemetryStore {
                 if mod_dt < cutoff {
                     if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
                         let out_path = unique_archive_path(&self.archive_dir, fname, now.timestamp());
-                        if compress_file_streaming_atomic(&path, &out_path).is_ok() {
-                            let _ = std::fs::remove_file(&path);
+                        if compress_file_streaming_atomic(&path, &out_path).is_ok()
+                            && std::fs::remove_file(&path).is_ok()
+                        {
                             archived_files += 1;
                         }
                     }
@@ -740,7 +757,10 @@ fn write_request_row(
     body: Option<&BodyCapture>,
     max_bodies: i64,
 ) {
-    let _ = conn.execute(
+    let Ok(tx) = conn.unchecked_transaction() else {
+        return;
+    };
+    let _ = tx.execute(
         "INSERT OR REPLACE INTO request_logs
          (ts, request_id, client_name, endpoint, requested_model, backend_id, upstream_model, voice_in, voice_out, stream, status, ttft_ms, total_ms, prompt_tokens, completion_tokens, error, has_body, flushed)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 0)",
@@ -766,7 +786,7 @@ fn write_request_row(
     );
 
     if let Some(b) = body {
-        let _ = conn.execute(
+        let _ = tx.execute(
             "INSERT OR REPLACE INTO body_captures
              (request_id, ts, client_name, endpoint, requested_model, upstream_model, raw_request, rewritten_request, raw_response, status, ttft_ms, total_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
@@ -786,23 +806,24 @@ fn write_request_row(
             ],
         );
         // Indexed O(log N) eviction instead of correlated NOT IN subquery
-        if let Ok(cutoff_id) = conn.query_row(
+        if let Ok(cutoff_id) = tx.query_row(
             "SELECT id FROM body_captures ORDER BY id DESC LIMIT 1 OFFSET ?1",
             params![max_bodies],
             |r| r.get::<_, i64>(0),
         ) {
-            let _ = conn.execute(
+            let _ = tx.execute(
                 "UPDATE request_logs SET has_body = 0 WHERE request_id IN (
                     SELECT request_id FROM body_captures WHERE id <= ?1
                  )",
                 params![cutoff_id],
             );
-            let _ = conn.execute(
+            let _ = tx.execute(
                 "DELETE FROM body_captures WHERE id <= ?1",
                 params![cutoff_id],
             );
         }
     }
+    let _ = tx.commit();
 }
 
 fn date_bucket(ts: &str, fallback: &str) -> String {

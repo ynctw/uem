@@ -303,6 +303,7 @@ pub async fn poll_all_backends(client: &Client, db: &ConfigDb, telemetry: &Telem
     let backend_name_by_id: HashMap<&str, &str> = snap
         .backends
         .iter()
+        .filter(|b| b.enabled)
         .map(|b| (b.id.as_str(), b.name.as_str()))
         .collect();
     let live_backends: HashSet<(String, String)> = snap

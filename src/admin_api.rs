@@ -386,7 +386,12 @@ pub async fn handle_upsert_alias(
         Ok(a) => a,
         Err(r) => return r,
     };
-    match state.db.upsert_model_alias(alias) {
+    let db = state.db.clone();
+    let res = tokio::task::spawn_blocking(move || db.upsert_model_alias(alias))
+        .await
+        .map_err(|e| format!("task join error: {e}"))
+        .and_then(|r| r);
+    match res {
         Ok(a) => {
             state
                 .telemetry
@@ -439,7 +444,12 @@ pub async fn handle_upsert_voice_alias(
         Ok(a) => a,
         Err(r) => return r,
     };
-    match state.db.upsert_voice_alias(va) {
+    let db = state.db.clone();
+    let res = tokio::task::spawn_blocking(move || db.upsert_voice_alias(va))
+        .await
+        .map_err(|e| format!("task join error: {e}"))
+        .and_then(|r| r);
+    match res {
         Ok(v) => {
             state.telemetry.record_audit(
                 "admin",
@@ -499,7 +509,12 @@ pub async fn handle_upsert_client(
         Ok(a) => a,
         Err(r) => return r,
     };
-    match state.db.upsert_client(cp) {
+    let db = state.db.clone();
+    let res = tokio::task::spawn_blocking(move || db.upsert_client(cp))
+        .await
+        .map_err(|e| format!("task join error: {e}"))
+        .and_then(|r| r);
+    match res {
         Ok(c) => {
             state
                 .telemetry
@@ -559,7 +574,12 @@ pub async fn handle_upsert_exposure(
         Ok(a) => a,
         Err(r) => return r,
     };
-    match state.db.upsert_client_exposure(ex) {
+    let db = state.db.clone();
+    let res = tokio::task::spawn_blocking(move || db.upsert_client_exposure(ex))
+        .await
+        .map_err(|e| format!("task join error: {e}"))
+        .and_then(|r| r);
+    match res {
         Ok(e) => {
             state.telemetry.record_audit(
                 "admin",
@@ -621,13 +641,23 @@ pub async fn handle_create_key(
     if req.role != "admin" && req.role != "client" {
         return err(StatusCode::BAD_REQUEST, "role must be 'admin' or 'client'");
     }
-    if req.role == "client" && req.client_id.is_none() {
+    if req.role == "client" && req.client_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none() {
         return err(
             StatusCode::BAD_REQUEST,
             "client_id is required for client keys",
         );
     }
-    match state.db.create_api_key(req.name, req.role, req.client_id) {
+    let scoped_client_id = if req.role == "admin" {
+        None
+    } else {
+        req.client_id
+    };
+    let db = state.db.clone();
+    let res = tokio::task::spawn_blocking(move || db.create_api_key(req.name, req.role, scoped_client_id))
+        .await
+        .map_err(|e| format!("task join error: {e}"))
+        .and_then(|r| r);
+    match res {
         Ok((record, plaintext)) => {
             state.telemetry.record_audit(
                 "admin",
@@ -709,7 +739,13 @@ pub async fn handle_set_settings(
     if let Err(msg) = validate_dynamic_settings(&ds) {
         return err(StatusCode::BAD_REQUEST, &msg);
     }
-    match state.db.set_dynamic_settings(&ds) {
+    let db = state.db.clone();
+    let ds_c = ds.clone();
+    let res = tokio::task::spawn_blocking(move || db.set_dynamic_settings(&ds_c))
+        .await
+        .map_err(|e| format!("task join error: {e}"))
+        .and_then(|r| r);
+    match res {
         Ok(()) => {
             state.settings_notify.notify_waiters();
             state
@@ -730,7 +766,12 @@ pub async fn handle_set_owu(
         Ok(a) => a,
         Err(r) => return r,
     };
-    match state.db.set_owu_config(&cfg) {
+    let db = state.db.clone();
+    let res = tokio::task::spawn_blocking(move || db.set_owu_config(&cfg))
+        .await
+        .map_err(|e| format!("task join error: {e}"))
+        .and_then(|r| r);
+    match res {
         Ok(saved) => {
             state
                 .telemetry

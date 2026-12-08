@@ -20,6 +20,7 @@ use futures_util::StreamExt;
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{Notify, Semaphore};
@@ -38,6 +39,39 @@ pub struct AppState {
     pub interceptor: Arc<dyn TrafficInterceptor>,
     pub settings_notify: Arc<Notify>,
     pub login_semaphore: Arc<Semaphore>,
+    pub inflight_streams: Arc<AtomicUsize>,
+    pub inflight_notify: Arc<Notify>,
+}
+
+struct StreamGuard {
+    counter: Arc<AtomicUsize>,
+    notify: Arc<Notify>,
+}
+
+impl StreamGuard {
+    fn new(state: &AppState) -> Self {
+        state.inflight_streams.fetch_add(1, Ordering::AcqRel);
+        Self {
+            counter: state.inflight_streams.clone(),
+            notify: state.inflight_notify.clone(),
+        }
+    }
+}
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        if self.counter.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.notify.notify_waiters();
+        }
+    }
+}
+
+fn is_binary_content_type(ct: &str) -> bool {
+    let mime = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    mime.starts_with("audio/")
+        || mime.starts_with("image/")
+        || mime.starts_with("video/")
+        || mime == "application/octet-stream"
 }
 
 /// v1 strict deterministic router operating entirely on the lock-free pre-indexed `ArcSwap` snapshot.
@@ -160,21 +194,23 @@ impl RouteResolver for DeterministicRouteResolver {
         // For /v1/audio/speech, honor voice alias backend pinning while respecting client isolation & model aliasing
         let (backend_id, upstream_model) = if ctx.endpoint == "/v1/audio/speech" {
             if let Some(va) = matched_voice_alias {
+                let va_model = va.upstream_model.as_deref().filter(|s| !s.trim().is_empty());
                 if !client_allow_all {
                     let allowed_for_voice = model_target
                         .as_ref()
-                        .map(|(bid, _)| bid == &va.backend_id)
+                        .map(|(bid, um)| {
+                            bid == &va.backend_id && va_model.map(|vm| vm == um).unwrap_or(true)
+                        })
                         .unwrap_or(false);
                     if !allowed_for_voice {
                         return Err(RouteError::Forbidden(format!(
-                            "voice alias '{}' targets a backend not exposed to client '{}'",
+                            "voice alias '{}' targets a backend or model not exposed to client '{}'",
                             va.alias_name, client_name
                         )));
                     }
                 }
-                let um = va
-                    .upstream_model
-                    .clone()
+                let um = va_model
+                    .map(str::to_string)
                     .or_else(|| model_target.as_ref().map(|(_, m)| m.clone()))
                     .unwrap_or_else(|| ctx.requested_model.clone());
                 (va.backend_id.clone(), um)
@@ -218,6 +254,9 @@ impl RouteResolver for DeterministicRouteResolver {
 
 /// Merges `src` into `dst` while resolving `!key` vs `key` conflicts in favor of `src`.
 fn merge_json_obj(dst: &mut Value, src: &Value) {
+    if !dst.is_object() {
+        *dst = json!({});
+    }
     if let (Some(d), Some(s)) = (dst.as_object_mut(), src.as_object()) {
         for (k, v) in s {
             if let Some(plain) = k.strip_prefix('!') {
@@ -469,6 +508,10 @@ pub async fn handle_list_models(
                 d.upstream_id == ex.model_name
             }
         });
+
+        if !pinned_explicit && alias.is_none() && disc.is_none() {
+            continue;
+        }
 
         let ctx = ex
             .context_override
@@ -900,20 +943,20 @@ pub async fn proxy_json_endpoint(
         .unwrap_or("application/json")
         .to_string();
 
-    let is_binary = content_type.starts_with("audio/")
-        || content_type.starts_with("image/")
-        || content_type.starts_with("video/")
-        || content_type == "application/octet-stream";
+    let is_binary = is_binary_content_type(&content_type);
+    let is_sse = content_type.to_ascii_lowercase().contains("text/event-stream");
 
-    if is_stream || content_type.contains("text/event-stream") || is_binary {
+    if is_stream || is_sse || is_binary {
         let mut upstream_stream = upstream_resp.bytes_stream();
         let state_bg = state.clone();
+        let stream_guard = StreamGuard::new(&state);
         let endpoint_owned = endpoint_path.to_string();
         let ct_owned = content_type.clone();
         let needs_post_body = state.interceptor.needs_body();
 
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
         tokio::spawn(async move {
+            let _guard = stream_guard;
             let mut ttft_ms: Option<u64> = None;
             let mut captured_resp = Vec::<u8>::new();
             let mut total_bytes: usize = 0;
@@ -1436,14 +1479,13 @@ pub async fn proxy_multipart_endpoint(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/json")
         .to_string();
-    let is_binary = content_type.starts_with("image/")
-        || content_type.starts_with("audio/")
-        || content_type.starts_with("video/")
-        || content_type == "application/octet-stream";
+    let is_binary = is_binary_content_type(&content_type);
+    let is_sse = content_type.to_ascii_lowercase().contains("text/event-stream");
 
     // Stream upstream multipart response (supports large edited images & SSE transcription streams)
     let mut upstream_stream = resp.bytes_stream();
     let state_bg = state.clone();
+    let stream_guard = StreamGuard::new(&state);
     let endpoint_owned = endpoint_path.to_string();
     let ct_owned = content_type.clone();
     let capture_enabled =
@@ -1457,6 +1499,7 @@ pub async fn proxy_multipart_endpoint(
 
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
     tokio::spawn(async move {
+        let _guard = stream_guard;
         let mut ttft_ms: Option<u64> = None;
         let mut captured_resp = Vec::<u8>::new();
         let mut total_bytes: usize = 0;
@@ -1560,7 +1603,7 @@ pub async fn proxy_multipart_endpoint(
                 upstream_model: decision.upstream_model,
                 voice_in: None,
                 voice_out: None,
-                stream: false,
+                stream: is_sse,
                 status: logged_status,
                 ttft_ms,
                 total_ms,
@@ -1735,10 +1778,12 @@ pub async fn handle_videos_status(
             let hdrs = resp.headers().clone();
             let mut upstream_stream = resp.bytes_stream();
             let tel = state.telemetry.clone();
+            let stream_guard = StreamGuard::new(&state);
             let b_name = b.name.clone();
 
             let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
             tokio::spawn(async move {
+                let _guard = stream_guard;
                 let mut stream_err: Option<String> = None;
                 let mut total_bytes = 0usize;
                 while let Some(chunk_res) = upstream_stream.next().await {

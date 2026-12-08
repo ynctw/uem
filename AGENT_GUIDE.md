@@ -53,12 +53,15 @@ In `client.default_params`, `alias.default_params`, and `exposure.param_override
 | `DELETE /api/admin/keys/{id}` | Revoke API key |
 | `GET /api/admin/settings` | Get `settings` and `owu` config |
 | `POST /api/admin/settings` | Update dynamic settings (all 4 fields required): `{"global_capture_bodies": bool, "flush_interval_minutes": 1..=43200, "archive_after_days": 1..=3650, "poll_interval_seconds": 5..=86400}` |
-| `POST /api/admin/owu` | Update OWU config: `{"enabled","base_url","api_key"?,"clear_api_key"?,"client_id"?,"compact_ratio","sync_capabilities"}` |
+| `POST /api/admin/owu` | Update OWU config (required: `enabled`, `base_url`, `compact_ratio`, `sync_capabilities`; optional: `api_key`, `clear_api_key`, `client_id`) |
 | `POST /api/admin/owu/sync` | Trigger Open WebUI sync immediately |
 | `POST /api/admin/flush` | Flush `/scratch` -> `/logs` and archive old logs immediately |
 | `GET /api/admin/logs?limit=100[&client=...]` | Query recent request stats and audit logs from `/scratch` |
 | `GET /api/admin/logs/{request_id}/body` | Fetch captured raw/rewritten request & raw response body from `/scratch` |
 | `GET /api/admin/inspector/stream` | Live SSE stream of captured request/response bodies |
+| `POST /api/auth/login` | Web GUI cookie login (`{"username","password"}`) |
+| `POST /api/auth/logout` | Clear Web GUI session cookie |
+| `GET /api/auth/me` | Check current admin session / bearer auth status |
 | `POST /api/auth/password` | Change admin password & rotate session secret (`{"username","new_password","current_password"?}`) |
 | `GET /metrics` | Prometheus metrics (pass `Authorization: Bearer $UEM_METRICS_TOKEN` if configured) |
 

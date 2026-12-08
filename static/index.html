@@ -663,6 +663,7 @@ document.getElementById('btnAddBackend').addEventListener('click', () => runSafe
     enabled: document.getElementById('bEnabled').checked, manual_voices: csv('bVoices')
   })});
   document.getElementById('bId').value = '';
+  document.getElementById('bKey').value = '';
   document.getElementById('bClearKey').checked = false;
   await refreshAll();
 }, 'Saved backend'));

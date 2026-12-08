@@ -18,6 +18,7 @@ use axum::{
 use clap::{Parser, Subcommand};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Notify, Semaphore};
@@ -132,6 +133,8 @@ async fn run_server() -> Result<(), String> {
         interceptor,
         settings_notify: settings_notify.clone(),
         login_semaphore,
+        inflight_streams: Arc::new(AtomicUsize::new(0)),
+        inflight_notify: Arc::new(Notify::new()),
     });
 
     // Background discovery + Open WebUI sync poller (wakes immediately on settings change)
@@ -172,17 +175,20 @@ async fn run_server() -> Result<(), String> {
         });
     }
 
-    // Background scratch -> log_dir flush + 30-day archive rotator (spawn_blocking + Notify wakeup)
+    // Background scratch -> log_dir flush + 30-day archive rotator (elapsed-aware so settings edits never starve flushes)
     {
         let st = state.clone();
         tokio::spawn(async move {
+            let mut last_flush = tokio::time::Instant::now();
             loop {
                 let ds = st.db.get_dynamic_settings();
                 let mins = ds
                     .flush_interval_minutes
                     .clamp(telemetry::MIN_FLUSH_MINUTES, telemetry::MAX_FLUSH_MINUTES);
+                let interval = Duration::from_secs(mins.saturating_mul(60));
+                let remaining = interval.saturating_sub(last_flush.elapsed());
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(mins.saturating_mul(60))) => {
+                    _ = tokio::time::sleep(remaining) => {
                         let tel = st.telemetry.clone();
                         let days = st.db.get_dynamic_settings().archive_after_days;
                         match tokio::task::spawn_blocking(move || tel.flush_and_archive(days)).await {
@@ -197,9 +203,10 @@ async fn run_server() -> Result<(), String> {
                             Ok(Err(e)) => tracing::error!(error = %e, "periodic scratch flush failed"),
                             Err(e) => tracing::error!(error = %e, "flush task join error"),
                         }
+                        last_flush = tokio::time::Instant::now();
                     }
                     _ = st.settings_notify.notified() => {
-                        // Settings updated; loop immediately re-reads flush_interval_minutes
+                        // Recalculate remaining time against existing last_flush without resetting timer
                     }
                 }
             }
@@ -309,6 +316,14 @@ async fn run_server() -> Result<(), String> {
             .await
             .map_err(|e| format!("HTTP server error: {e}"))
     };
+
+    // Wait up to 5s for detached streaming tasks to finish recording telemetry before final flush
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while state.inflight_streams.load(Ordering::Acquire) > 0 {
+            state.inflight_notify.notified().await;
+        }
+    })
+    .await;
 
     // Drain completed — NOW flush debounced key timestamps + scratch telemetry to disk
     let ds = state.db.get_dynamic_settings();
