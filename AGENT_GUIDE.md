@@ -228,9 +228,28 @@ flags the operator typed on top. A rerun therefore never resets a flag the opera
 - One pass runs at a time. `POLL_GATE` guards a full discovery cycle, a single-backend poll, and an
   Open WebUI sync. A trigger that finds the gate busy skips its own work and logs one `DEBUG` line.
   A skipped timer cycle runs again on the next interval. An explicit `POST /api/admin/owu/sync` that
-  finds the gate busy answers `502` with `a discovery pass or Open WebUI sync is already running`.
+  finds the gate busy answers `409`. The same call answers `400` when Open WebUI sync is disabled or
+  `base_url` / `api_key` are not configured. A remote failure answers `502`.
 - A discovery cycle reads the stored model list from the snapshot once. It does not query SQLite per
   backend.
 - Admin handlers that read or write the config database run the query on the blocking pool. The
   database keeps one connection behind a `std::sync::Mutex`, so a query on a Tokio worker can park
   that worker.
+
+## Model identity and Open WebUI retire
+
+- One rule maps an upstream model id to a backend: `find_discovered_for_upstream` returns the first
+  enabled and healthy backend, otherwise the first enabled backend. `GET /v1/models`, the router,
+  and the Open WebUI target collector all call it, so a listed row and a routed request always name
+  the same backend.
+- A pinned exposure (`backend_id` + `upstream_model`) lists `owned_by` from its backend even before
+  discovery stores a row. Its modality comes from the alias, the discovered row, or
+  `infer_modality(backend kind, upstream id)` in that order.
+- Discovery drops duplicate ids in one upstream model list at parse time. Change detection compares
+  `(context_length, modality, max_output_tokens)` per id plus the full id set. A duplicate id no
+  longer starts a sync on every cycle.
+- Each Open WebUI sync stores the ids it covered in the `owu_imported_ids` key-value row. The next
+  sync deletes every stored id it no longer covers with `POST /api/v1/models/model/delete`. A failed
+  delete stays in the row and retries on the next sync. A sync with no targets retires nothing.
+- A disabled backend keeps its `uem_backend_up` series and reports `0`. Prune removes a series only
+  when the backend no longer exists.

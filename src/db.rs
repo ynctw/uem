@@ -826,6 +826,35 @@ impl ConfigDb {
         }
     }
 
+    /// Model ids the last successful Open WebUI sync covered. Used to retire stale OWU models.
+    pub fn get_owu_imported_ids(&self) -> Vec<String> {
+        let Ok(conn) = self.lock_conn() else {
+            return vec![];
+        };
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM kv_settings WHERE key = 'owu_imported_ids'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        raw.and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn set_owu_imported_ids(&self, ids: &[String]) {
+        let Ok(conn) = self.lock_conn() else { return };
+        let Ok(encoded) = serde_json::to_string(ids) else {
+            return;
+        };
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO kv_settings (key, value) VALUES ('owu_imported_ids', ?1)",
+            params![encoded],
+        );
+    }
+
     // ---- Persistent Video Job Ownership ----
 
     pub fn record_video_job(&self, job_id: &str, backend_id: &str, client_id: &str) {

@@ -31,7 +31,7 @@ pub fn extract_context_from_model_json(v: &Value) -> Option<i64> {
         .filter(|&n| n > 0)
 }
 
-fn infer_modality(backend_kind: &str, model_id: &str) -> String {
+pub(crate) fn infer_modality(backend_kind: &str, model_id: &str) -> String {
     match backend_kind {
         "tts" => "tts".to_string(),
         "asr" => "asr".to_string(),
@@ -59,6 +59,8 @@ async fn poll_backend_inner(
     previous_models: &[DiscoveredModel],
 ) -> bool {
     if !backend.enabled {
+        // Keep the series and report zero. A scrape must still see the backend.
+        telemetry.set_backend_gauge(&backend.name, &backend.kind, false);
         return false;
     }
     let base = backend.base_url.trim_end_matches('/');
@@ -134,20 +136,32 @@ async fn poll_backend_inner(
         }
     }
 
-    let prev_map: HashMap<String, Option<i64>> = previous_models
+    // Stored capability per upstream model, for the change check below.
+    let prev_map: HashMap<&str, (Option<i64>, &str, Option<i64>)> = previous_models
         .iter()
         .filter(|m| m.backend_id == backend.id)
-        .map(|m| (m.upstream_id.clone(), m.context_length))
+        .map(|m| {
+            (
+                m.upstream_id.as_str(),
+                (m.context_length, m.modality.as_str(), m.max_output_tokens),
+            )
+        })
         .collect();
 
     let mut discovered = Vec::with_capacity(items.len());
     let mut changed = false;
 
     if models_ok {
+        // An upstream can list the same id twice. Keep the first answer, so the id set below is a
+        // stable key set and the change check does not fire on every cycle.
+        let mut seen_ids: HashSet<String> = HashSet::new();
         for item in items {
             let Some(id) = item.get("id").and_then(|x| x.as_str()) else {
                 continue;
             };
+            if !seen_ids.insert(id.to_string()) {
+                continue;
+            }
             let ctx = extract_context_from_model_json(&item).or(fallback_ctx);
             let max_out = item
                 .get("max_output_tokens")
@@ -158,7 +172,9 @@ async fn poll_backend_inner(
             if let Some(c) = ctx {
                 telemetry.set_model_context_gauge(&backend.name, id, c);
             }
-            if prev_map.get(id).copied().flatten() != ctx || !prev_map.contains_key(id) {
+            // A new model, a lost context length, a modality flip, or a changed output cap all mean
+            // the published catalogue is stale.
+            if prev_map.get(id).copied() != Some((ctx, modality.as_str(), max_out)) {
                 changed = true;
                 if let Some(c) = ctx {
                     telemetry.record_audit(
@@ -180,7 +196,11 @@ async fn poll_backend_inner(
             });
         }
 
-        if prev_map.len() != discovered.len() {
+        // Compare the id sets, not the row counts. Duplicate ids on the upstream never change the
+        // stored set, so a steady catalogue stops the re-sync loop.
+        let now_ids: HashSet<&str> = discovered.iter().map(|d| d.upstream_id.as_str()).collect();
+        let prev_ids: HashSet<&str> = prev_map.keys().copied().collect();
+        if now_ids != prev_ids {
             changed = true;
         }
     }
@@ -328,7 +348,6 @@ pub async fn poll_all_backends(client: &Client, db: &ConfigDb, telemetry: &Telem
     let live_backends: HashSet<(String, String)> = snap
         .backends
         .iter()
-        .filter(|b| b.enabled)
         .map(|b| (b.name.clone(), b.kind.clone()))
         .collect();
     let live_models: HashSet<(String, String)> = snap
@@ -406,20 +425,58 @@ mod tests {
         );
     }
 
+    /// The poll entry points share one process-wide gate. Tests that call them take this lock
+    /// first, so one test's gate never makes another test skip its poll.
+    static TEST_POLL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn poll_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        TEST_POLL_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// A second trigger while a pass runs skips the upstream instead of stacking a second fan-out.
     #[tokio::test]
     async fn poll_gate_coalesces_overlapping_polls() {
         let env = crate::testutil::TestEnv::new().await;
         env.mock.set_delay_ms(300);
+        let _guard = poll_test_guard();
 
         let first = poll_all_backends(&env.state.http, &env.state.db, &env.state.telemetry);
         let second = poll_all_backends(&env.state.http, &env.state.db, &env.state.telemetry);
         let (_first_changed, _second_changed) = tokio::join!(first, second);
 
-        assert_eq!(
-            env.mock.hits(),
-            1,
-            "only one pass may reach the upstream"
-        );
+        assert_eq!(env.mock.hits(), 1, "only one pass may reach the upstream");
+    }
+
+    /// A duplicate id in the upstream model list is dropped at parse time. A later pass sees the
+    /// same id set and returns "unchanged", so no auto sync runs on every cycle.
+    #[tokio::test]
+    async fn duplicate_model_ids_do_not_repoll() {
+        let env = crate::testutil::TestEnv::new().await;
+        env.mock.set_body(crate::testutil::MockBody::Json(
+            json!({
+                "object": "list",
+                "data": [
+                    { "id": "alpha", "n_ctx": 4096 },
+                    { "id": "alpha", "n_ctx": 4096 }
+                ]
+            })
+            .to_string(),
+        ));
+        let _guard = poll_test_guard();
+
+        let first =
+            poll_all_backends(&env.state.http, &env.state.db, &env.state.telemetry).await;
+        assert!(first, "the first pass discovers alpha");
+        let second =
+            poll_all_backends(&env.state.http, &env.state.db, &env.state.telemetry).await;
+        assert!(!second, "a duplicate id must not look like a change");
+
+        let rows: Vec<_> = env
+            .db
+            .list_discovered_models()
+            .into_iter()
+            .filter(|m| m.upstream_id == "alpha")
+            .collect();
+        assert_eq!(rows.len(), 1, "one stored row per upstream id");
     }
 }

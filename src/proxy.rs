@@ -99,7 +99,9 @@ fn find_enabled_backend<'a>(snap: &'a ConfigSnapshot, id: &str) -> Option<&'a Ba
 
 /// Deterministic tie-breaker for duplicate `upstream_id`s across backends:
 /// prefers the first enabled & healthy backend, falling back to the first enabled backend.
-fn find_discovered_for_upstream<'a>(
+/// Every code path that maps an upstream id to a backend calls this, so listing and routing
+/// always agree.
+pub(crate) fn find_discovered_for_upstream<'a>(
     snap: &'a ConfigSnapshot,
     upstream_id: &str,
 ) -> Option<(&'a Backend, &'a crate::db::DiscoveredModel)> {
@@ -627,18 +629,21 @@ pub async fn handle_list_models(
                 continue;
             }
         }
-        let disc = snap.discovered_models.iter().find(|d| {
-            if !enabled_backends.contains_key(d.backend_id.as_str()) {
-                return false;
-            }
-            if let (Some(bid), Some(um)) = (&ex.backend_id, &ex.upstream_model) {
-                d.backend_id == *bid && d.upstream_id == *um
-            } else if let Some(a) = alias {
-                d.backend_id == a.backend_id && d.upstream_id == a.upstream_model
-            } else {
-                d.upstream_id == ex.model_name
-            }
-        });
+        // Same pick as the router. A pinned or aliased pair matches exactly. The name-only
+        // fallback uses the healthy-first helper so listing and routing never diverge.
+        let disc = if let (Some(bid), Some(um)) = (&ex.backend_id, &ex.upstream_model) {
+            snap
+                .discovered_models
+                .iter()
+                .find(|d| &d.backend_id == bid && &d.upstream_id == um)
+        } else if let Some(a) = alias {
+            snap
+                .discovered_models
+                .iter()
+                .find(|d| d.backend_id == a.backend_id && d.upstream_id == a.upstream_model)
+        } else {
+            find_discovered_for_upstream(&snap, &ex.model_name).map(|(_, d)| d)
+        };
 
         if !pinned_explicit && alias.is_none() && disc.is_none() {
             continue;
@@ -649,18 +654,36 @@ pub async fn handle_list_models(
             .or_else(|| alias.and_then(|a| a.context_override))
             .or_else(|| disc.and_then(|d| d.context_length));
         let max_out = disc.and_then(|d| d.max_output_tokens);
-        let modality = alias
-            .map(|a| a.modality.as_str())
-            .or_else(|| disc.map(|d| d.modality.as_str()))
-            .unwrap_or("text");
+        let modality = if let Some(a) = alias {
+            a.modality.clone()
+        } else if let Some(d) = disc {
+            d.modality.clone()
+        } else {
+            // Pinned pair with no discovery row yet: infer from the backend kind.
+            let kind = ex
+                .backend_id
+                .as_deref()
+                .and_then(|bid| find_enabled_backend(&snap, bid))
+                .map(|b| b.kind.as_str())
+                .unwrap_or_default();
+            let upstream = ex
+                .upstream_model
+                .as_deref()
+                .unwrap_or(ex.model_name.as_str());
+            crate::discovery::infer_modality(kind, upstream)
+        };
+        // A pinned exposure names its backend even before discovery fills in a row.
         let owner = disc
-            .and_then(|d| enabled_backends.get(d.backend_id.as_str()).copied())
+            .map(|d| d.backend_id.as_str())
+            .or_else(|| alias.map(|a| a.backend_id.as_str()))
+            .or_else(|| ex.backend_id.as_deref())
+            .and_then(|bid| enabled_backends.get(bid).copied())
             .unwrap_or("uem");
 
         data.push(build_enriched_model_json(
             &ex.model_name,
             owner,
-            modality,
+            &modality,
             ctx,
             max_out,
             &ex.input_modalities,
@@ -713,19 +736,17 @@ pub async fn handle_list_models(
             "tool_choice".to_string(),
         ];
 
-        for d in snap
-            .discovered_models
-            .iter()
-            .filter(|d| enabled_backends.contains_key(d.backend_id.as_str()))
-        {
-            if seen.contains(&d.upstream_id) {
+        let mut listed_upstreams: HashSet<&str> = HashSet::new();
+        for d in &snap.discovered_models {
+            if seen.contains(&d.upstream_id) || !listed_upstreams.insert(d.upstream_id.as_str()) {
                 continue;
             }
-            let owner = enabled_backends
-                .get(d.backend_id.as_str())
-                .copied()
-                .unwrap_or("uem");
-            let (in_m, out_m) = match d.modality.as_str() {
+            // List the row the router would pick: first healthy enabled backend, else first
+            // enabled backend.
+            let Some((backend, dm)) = find_discovered_for_upstream(&snap, &d.upstream_id) else {
+                continue;
+            };
+            let (in_m, out_m) = match dm.modality.as_str() {
                 "embedding" => (vec!["text".into()], vec!["text".into()]),
                 "image" => (vec!["text".into(), "image".into()], vec!["image".into()]),
                 "video" => (vec!["text".into(), "image".into()], vec!["video".into()]),
@@ -734,16 +755,15 @@ pub async fn handle_list_models(
                 _ => (vec!["text".into(), "image".into()], vec!["text".into()]),
             };
             data.push(build_enriched_model_json(
-                &d.upstream_id,
-                owner,
-                &d.modality,
-                d.context_length,
-                d.max_output_tokens,
+                &dm.upstream_id,
+                &backend.name,
+                &dm.modality,
+                dm.context_length,
+                dm.max_output_tokens,
                 &in_m,
                 &out_m,
                 &default_params_list,
             ));
-            seen.insert(d.upstream_id.clone());
         }
     }
 

@@ -33,6 +33,8 @@ pub enum MockBody {
     },
     /// Server-sent events, one item per chunk, with an optional gap between chunks.
     Sse { chunks: Vec<String>, gap_ms: u64 },
+    /// Answers with SSE headers at once, then sends nothing. A live stream that stays open.
+    Quiet,
     /// Accepts the request, records it, and never answers. Models a wedged backend.
     Hang,
 }
@@ -93,6 +95,23 @@ fn sse_stream(
     })
 }
 
+/// A stream that sends nothing and ends only when the server drops it. Dropping it before it
+/// finished marks the response cancelled, like a client hang-up mid-stream.
+fn quiet_stream(
+    cancelled: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
+) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
+    let flag = CancelFlag {
+        cancelled,
+        finished,
+    };
+    futures_util::stream::unfold(flag, |flag| async move {
+        std::future::pending::<()>().await;
+        drop(flag);
+        None::<(Result<Bytes, std::io::Error>, CancelFlag)>
+    })
+}
+
 async fn mock_handle(
     State(st): State<Arc<MockState>>,
     parts: Parts,
@@ -143,6 +162,15 @@ async fn mock_handle(
             .body(Body::from_stream(sse_stream(
                 chunks,
                 gap_ms,
+                st.cancelled.clone(),
+                st.finished.clone(),
+            )))
+            .unwrap(),
+        MockBody::Quiet => Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .header(header::CACHE_CONTROL, "no-cache")
+            .body(Body::from_stream(quiet_stream(
                 st.cancelled.clone(),
                 st.finished.clone(),
             )))
