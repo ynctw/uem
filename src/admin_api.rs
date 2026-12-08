@@ -983,6 +983,10 @@ pub async fn handle_flush_now(State(state): State<Arc<AppState>>, headers: Heade
     let telemetry = state.telemetry.clone();
     let db = state.db.clone();
     let res = tokio::task::spawn_blocking(move || {
+        let purged = db.purge_video_jobs_older_than(ds.archive_after_days);
+        if purged > 0 {
+            tracing::info!(purged, "purged expired video job rows");
+        }
         db.flush_key_last_used();
         telemetry.flush_and_archive(ds.archive_after_days)
     })

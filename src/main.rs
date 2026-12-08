@@ -236,6 +236,15 @@ async fn run_server() -> Result<(), String> {
                     _ = tokio::time::sleep(remaining) => {
                         let tel = st.telemetry.clone();
                         let days = st.db.get_dynamic_settings().archive_after_days;
+                        let db_p = st.db.clone();
+                        let purged = tokio::task::spawn_blocking(move || {
+                            db_p.purge_video_jobs_older_than(days)
+                        })
+                        .await
+                        .unwrap_or(0);
+                        if purged > 0 {
+                            tracing::info!(purged, "purged expired video job rows");
+                        }
                         match tokio::task::spawn_blocking(move || tel.flush_and_archive(days)).await {
                             Ok(Ok(rep)) => {
                                 tracing::info!(
@@ -683,6 +692,59 @@ mod router_tests {
             .iter()
             .any(|r| r.requested_model == "<missing_model>"));
         assert!(rows.iter().all(|r| r.backend_id == "unrouted"));
+    }
+
+    /// A known job on a disabled backend answers 503. An unknown id answers 404. A malformed id
+    /// answers 400. Each reject writes exactly one telemetry row.
+    #[tokio::test]
+    async fn video_job_status_maps_errors() {
+        let env = TestEnv::new().await;
+        env.db
+            .record_video_job("vid-down", &env.backend_id, &env.client_id);
+        env.db
+            .upsert_backend(
+                Some(env.backend_id.clone()),
+                "mock-a".to_string(),
+                "llamacpp".to_string(),
+                env.mock.base_url.clone(),
+                None,
+                false,
+                false,
+                vec![],
+            )
+            .unwrap();
+
+        let (status, _) = status_of(
+            env.state.clone(),
+            get_req("/v1/videos/generations/vid-down", Some(&env.client_key)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+        let (status, _) = status_of(
+            env.state.clone(),
+            get_req("/v1/videos/generations/vid-never", Some(&env.client_key)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, _) = status_of(
+            env.state.clone(),
+            // Percent-decodes to "a\u{E}b"; the control byte makes it malformed.
+            get_req("/v1/videos/generations/a%0Eb", Some(&env.client_key)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let rows = env.recorded_requests(10);
+        let vid_rows: Vec<_> = rows
+            .iter()
+            .filter(|r| r.endpoint == "/v1/videos/generations/{id}")
+            .collect();
+        assert_eq!(vid_rows.len(), 3, "each reject writes one row");
+        assert!(vid_rows.iter().any(|r| r.status == 503));
+        assert!(vid_rows.iter().any(|r| r.status == 404));
+        assert!(vid_rows.iter().any(|r| r.status == 400));
     }
 
     #[tokio::test]

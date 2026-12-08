@@ -522,13 +522,18 @@ fn truncate_str(s: &str, max_bytes: usize) -> String {
     format!("{}...[truncated {}B]", &s[..end], s.len() - end)
 }
 
+/// A video job id is echoed back into the backend URL. It must stay short, printable, and free
+/// of path or query syntax, so it can never traverse a path or rewrite the request target.
+/// Spaces and other printable punctuation are allowed: backends mint ids in many shapes.
 pub fn is_valid_job_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
+        && !id.contains('/')
+        && !id.contains('\\')
         && !id.contains("..")
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && !id.contains('?')
+        && !id.contains('#')
+        && !id.chars().any(|c| c.is_control())
 }
 
 /// Incremental SSE line buffer for extracting `usage` tokens safely across TCP chunk boundaries.
@@ -2032,6 +2037,7 @@ pub async fn handle_videos_status(
         .await
         .ok()
         .flatten();
+    let job_known = job_rec.is_some();
 
     let snap = state.db.snapshot();
     let target_backend = if let Some((bid, owner_cid)) = job_rec {
@@ -2062,7 +2068,18 @@ pub async fn handle_videos_status(
     };
 
     let Some(b) = target_backend else {
-        let msg = format!("video job '{job_id}' not found");
+        // A known job whose backend is disabled or deleted is not a missing job.
+        let (code, msg) = if job_known {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("video job backend unavailable for '{job_id}'"),
+            )
+        } else {
+            (
+                StatusCode::NOT_FOUND,
+                format!("video job '{job_id}' not found"),
+            )
+        };
         record_error_telemetry(
             &state.telemetry,
             ts,
@@ -2076,11 +2093,11 @@ pub async fn handle_videos_status(
             None,
             None,
             false,
-            StatusCode::NOT_FOUND,
+            code,
             start.elapsed().as_millis() as u64,
             msg.clone(),
         );
-        return json_err(StatusCode::NOT_FOUND, &msg);
+        return json_err(code, &msg);
     };
 
     let url = format!(
@@ -2255,8 +2272,15 @@ mod tests {
     #[test]
     fn job_id_validation_rejects_traversal() {
         assert!(is_valid_job_id("vid_1234-abc.5"));
+        // Backend id shapes vary; printable content passes.
+        assert!(is_valid_job_id("job 07:59 "));
+        assert!(is_valid_job_id(&"x".repeat(128)));
         assert!(!is_valid_job_id("../admin/status"));
         assert!(!is_valid_job_id("abc?foo=1"));
+        assert!(!is_valid_job_id("frag#1"));
+        assert!(!is_valid_job_id("a\\b"));
+        assert!(!is_valid_job_id("a\u{1}b"));
+        assert!(!is_valid_job_id(&"x".repeat(129)));
         assert!(!is_valid_job_id(""));
     }
 
