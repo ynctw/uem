@@ -882,6 +882,18 @@ impl ConfigDb {
         .ok()
     }
 
+    /// Deletes video job rows created more than `days` ago. Returns the deleted row count.
+    pub fn purge_video_jobs_older_than(&self, days: u64) -> usize {
+        let cutoff = chrono::Duration::try_days(days.min(36_500) as i64)
+            .map(|d| (Utc::now() - d).to_rfc3339())
+            .unwrap_or_else(|| Utc::now().to_rfc3339());
+        let Ok(conn) = self.lock_conn() else {
+            return 0;
+        };
+        conn.execute("DELETE FROM video_jobs WHERE created_at < ?1", params![cutoff])
+            .unwrap_or(0)
+    }
+
     // ---- Backends ----
 
     fn read_backends_locked(conn: &Connection) -> Result<Vec<Backend>, String> {
@@ -1009,8 +1021,12 @@ impl ConfigDb {
     pub fn delete_backend(&self, id: &str) -> Result<bool, String> {
         let n = {
             let conn = self.lock_conn()?;
-            conn.execute("DELETE FROM backends WHERE id = ?1", params![id])
-                .map_err(|e| e.to_string())?
+            let n = conn
+                .execute("DELETE FROM backends WHERE id = ?1", params![id])
+                .map_err(|e| e.to_string())?;
+            // Job rows of a deleted backend could only ever answer 503.
+            let _ = conn.execute("DELETE FROM video_jobs WHERE backend_id = ?1", params![id]);
+            n
         };
         if n > 0 {
             self.reload_snapshot()?;
@@ -1468,8 +1484,11 @@ impl ConfigDb {
     pub fn delete_client(&self, id: &str) -> Result<bool, String> {
         let n = {
             let conn = self.lock_conn()?;
-            conn.execute("DELETE FROM client_profiles WHERE id = ?1", params![id])
-                .map_err(|e| e.to_string())?
+            let n = conn
+                .execute("DELETE FROM client_profiles WHERE id = ?1", params![id])
+                .map_err(|e| e.to_string())?;
+            let _ = conn.execute("DELETE FROM video_jobs WHERE client_id = ?1", params![id]);
+            n
         };
         if n > 0 {
             self.reload_snapshot()?;
@@ -1893,5 +1912,68 @@ mod tests {
         )
         .unwrap();
         assert!(a.enabled && a.modality == "text");
+    }
+
+    #[test]
+    fn video_job_rows_follow_backend_and_age() {
+        let base = std::env::temp_dir().join(format!("uem-db-jobs-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let db = ConfigDb::open(&base.join("config.db")).unwrap();
+        db.ensure_bootstrap("admin", Some("testpass123"), 720, 30, 30)
+            .unwrap();
+
+        let backend = db
+            .upsert_backend(
+                None,
+                "vidb".into(),
+                "video".into(),
+                "http://127.0.0.1:8080".into(),
+                None,
+                false,
+                true,
+                vec![],
+            )
+            .unwrap();
+        let client = db
+            .upsert_client(ClientProfile {
+                id: String::new(),
+                name: "vc".into(),
+                description: None,
+                allow_all_models: false,
+                capture_bodies: false,
+                default_params: json!({}),
+                enabled: true,
+                created_at: String::new(),
+            })
+            .unwrap();
+
+        db.record_video_job("vid-a", &backend.id, &client.id);
+        db.record_video_job("vid-b", &backend.id, &client.id);
+
+        // Deleting the backend removes its job rows.
+        db.delete_backend(&backend.id).unwrap();
+        assert!(db.lookup_video_job("vid-a").is_none());
+        assert!(db.lookup_video_job("vid-b").is_none());
+
+        // The age purge deletes only rows older than the cutoff.
+        db.record_video_job("vid-old", "gone", "gone");
+        db.record_video_job("vid-new", "gone", "gone");
+        {
+            let conn = db.lock_conn().unwrap();
+            conn.execute(
+                "UPDATE video_jobs SET created_at = ?1 WHERE job_id = 'vid-old'",
+                params!["2000-01-01T00:00:00+00:00"],
+            )
+            .unwrap();
+        }
+        assert_eq!(db.purge_video_jobs_older_than(30), 1);
+        assert!(db.lookup_video_job("vid-old").is_none());
+        assert!(db.lookup_video_job("vid-new").is_some());
+
+        // Deleting the client removes its remaining job rows.
+        db.delete_client(&client.id).unwrap();
+        assert!(db.lookup_video_job("vid-new").is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

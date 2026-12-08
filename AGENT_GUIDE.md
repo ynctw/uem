@@ -253,3 +253,18 @@ flags the operator typed on top. A rerun therefore never resets a flag the opera
   delete stays in the row and retries on the next sync. A sync with no targets retires nothing.
 - A disabled backend keeps its `uem_backend_up` series and reports `0`. Prune removes a series only
   when the backend no longer exists.
+
+## Video job lifecycle
+
+- A completed `POST /v1/videos/generations` registers the job id with its backend and client in the
+  `video_jobs` table. Only the owning client or an admin bearer key may poll the job status. An
+  admin key has no client profile, so it matches the virtual id `__uem_admin__`.
+- `GET /v1/videos/generations/{id}` answers `503` when the job row exists but its backend is
+  disabled or deleted, and `404` when no row exists. A malformed id answers `400` before any lookup.
+- A job id must be non-empty, at most 128 bytes, and free of `/`, `\`, `..`, `?`, `#`, and control
+  characters. Spaces are valid. UEM echoes the id into the backend URL unchanged.
+- Deleting a backend or a client deletes its `video_jobs` rows. Every scratch flush also purges
+  job rows older than `archive_after_days`.
+- A job created with an admin key stores `client_id = "__uem_admin__"`. That virtual id matches no
+  exposure, so such a job gets no exposure `param_overrides`, and no `capture_bodies`. Any admin
+  key may poll any job. All three points are intended behaviour.
