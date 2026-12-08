@@ -39,6 +39,8 @@ pub struct AppState {
     pub interceptor: Arc<dyn TrafficInterceptor>,
     pub settings_notify: Arc<Notify>,
     pub login_semaphore: Arc<Semaphore>,
+    /// Login attempt limiter for the admin console. Keyed by source address and username.
+    pub login_limit: Arc<crate::admin_api::LoginRateLimit>,
     pub inflight_streams: Arc<AtomicUsize>,
     pub inflight_notify: Arc<Notify>,
     /// One permit per streaming pump. Bounds how many tasks a wedged backend can pin at once.
@@ -475,7 +477,9 @@ fn record_client_error(
 }
 
 /// Takes one streaming permit. Returns `None` when the stream budget is full.
-fn take_stream_slot(state: &AppState) -> Option<tokio::sync::OwnedPermit<Arc<Semaphore>>> {
+fn take_stream_slot(
+    state: &AppState,
+) -> Option<tokio::sync::OwnedSemaphorePermit<Arc<Semaphore>>> {
     state.stream_slots.clone().try_acquire_owned().ok()
 }
 

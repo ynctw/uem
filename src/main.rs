@@ -88,6 +88,9 @@ async fn run_server() -> Result<(), String> {
     let cfg = config::RuntimeConfig::from_env();
     cfg.validate()?;
     cfg.ensure_dirs().map_err(|e| format!("create dirs: {e}"))?;
+    if cfg.metrics_bearer_token.is_none() {
+        tracing::warn!("UEM_METRICS_TOKEN is not set; GET /metrics answers 404");
+    }
 
     let db_path = cfg.data_dir.join("config.db");
     let db = db::ConfigDb::open(&db_path)?;
@@ -99,18 +102,45 @@ async fn run_server() -> Result<(), String> {
         cfg.poll_interval_seconds,
     )?;
 
-    if let Some(pw) = gen_pw {
-        tracing::warn!(
-            username = %cfg.admin_username,
-            password = %pw,
-            "BOOTSTRAPPED initial Web GUI admin password (set UEM_ADMIN_PASSWORD or change in GUI)"
-        );
-    }
-    if let Some(key) = gen_admin_key {
-        tracing::warn!(
-            admin_token = %key,
-            "BOOTSTRAPPED initial admin Bearer API key (save this for `uem ctl` and agents)"
-        );
+    if gen_pw.is_some() || gen_admin_key.is_some() {
+        // Generated credentials go to a file inside the data directory. Container logs
+        // often reach more places than the operator controls, so the values stay out of
+        // the log. `UEM_BOOTSTRAP_LOG_SECRETS=1` restores logging of the values.
+        let mut log_values = cfg.bootstrap_log_secrets;
+        match write_bootstrap_secrets(
+            &cfg.bootstrap_secrets_file,
+            &cfg.admin_username,
+            gen_pw.as_deref(),
+            gen_admin_key.as_deref(),
+        ) {
+            Ok(()) => tracing::warn!(
+                path = %cfg.bootstrap_secrets_file.display(),
+                "BOOTSTRAPPED initial credentials written to this file (mode 0600); delete the file after you save the values"
+            ),
+            Err(e) => {
+                tracing::error!(
+                    error = %e,
+                    path = %cfg.bootstrap_secrets_file.display(),
+                    "could not write the bootstrap credentials file; logging the values instead"
+                );
+                log_values = true;
+            }
+        }
+        if log_values {
+            if let Some(pw) = gen_pw {
+                tracing::warn!(
+                    username = %cfg.admin_username,
+                    password = %pw,
+                    "BOOTSTRAPPED initial Web GUI admin password (set UEM_ADMIN_PASSWORD or change in GUI)"
+                );
+            }
+            if let Some(key) = gen_admin_key {
+                tracing::warn!(
+                    admin_token = %key,
+                    "BOOTSTRAPPED initial admin Bearer API key (save this for `uem ctl` and agents)"
+                );
+            }
+        }
     }
 
     let telemetry = telemetry::TelemetryStore::open(
@@ -138,6 +168,7 @@ async fn run_server() -> Result<(), String> {
         interceptor,
         settings_notify: settings_notify.clone(),
         login_semaphore,
+        login_limit: Arc::new(admin_api::LoginRateLimit::new(cfg.login_rate_per_min)),
         inflight_streams: Arc::new(AtomicUsize::new(0)),
         inflight_notify: Arc::new(Notify::new()),
         stream_slots: Arc::new(Semaphore::new(cfg.max_inflight_streams)),
@@ -258,14 +289,14 @@ async fn run_server() -> Result<(), String> {
             .map_err(|e| format!("load TLS cert/key: {e}"))?;
         axum_server::bind_rustls(addr, tls_cfg)
             .handle(handle)
-            .serve(app.into_make_service())
+            .serve(app.into_make_service_with_connect_info::<SocketAddr>())
             .await
             .map_err(|e| format!("TLS server error: {e}"))
     } else {
         tracing::info!(%addr, "starting UEM HTTP gateway");
         axum_server::bind(addr)
             .handle(handle)
-            .serve(app.into_make_service())
+            .serve(app.into_make_service_with_connect_info::<SocketAddr>())
             .await
             .map_err(|e| format!("HTTP server error: {e}"))
     };
@@ -319,26 +350,88 @@ async fn wait_for_streams(state: &proxy::AppState, budget: Duration) -> bool {
     tokio::time::timeout(budget, drain).await.is_ok()
 }
 
+/// Writes generated bootstrap credentials to `path` with mode 0600. The file lives in the data
+/// directory, so a normal volume backup keeps it. An operator deletes it after saving the values.
+fn write_bootstrap_secrets(
+    path: &std::path::Path,
+    username: &str,
+    password: Option<&str>,
+    admin_key: Option<&str>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    let mut out = std::io::BufWriter::new(&mut file);
+    writeln!(
+        out,
+        "# UEM bootstrap credentials. Delete this file after you save the values."
+    )?;
+    if let Some(pw) = password {
+        writeln!(out, "admin username: {username}")?;
+        writeln!(out, "admin password: {pw}")?;
+    }
+    if let Some(key) = admin_key {
+        writeln!(out, "admin bearer key: {key}")?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
 /// Builds the full application router. `run_server` and the in-process router tests share this
 /// function so the tests exercise the real route table, layers, and body limits.
 fn build_router(state: Arc<proxy::AppState>) -> Router {
-    // Inference routes allow permissive CORS for browser harnesses; admin routes stay same-origin
+    // Only these two inference routes accept a whole uploaded file, so only they carry the large
+    // body limit.
+    let heavy_inference_routes = Router::new()
+        .route(
+            "/v1/audio/transcriptions",
+            post(proxy::handle_audio_transcriptions),
+        )
+        .route("/v1/images/edits", post(proxy::handle_images_edits))
+        .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
+        .layer(CorsLayer::permissive());
+
+    // The other inference routes accept JSON bodies only.
     let inference_routes = Router::new()
         .route("/v1/models", get(proxy::handle_list_models))
         .route("/v1/chat/completions", post(proxy::handle_chat_completions))
         .route("/v1/completions", post(proxy::handle_completions))
         .route("/v1/embeddings", post(proxy::handle_embeddings))
         .route("/v1/audio/speech", post(proxy::handle_audio_speech))
-        .route("/v1/audio/transcriptions", post(proxy::handle_audio_transcriptions))
         .route("/v1/audio/voices", get(proxy::handle_list_voices))
         .route("/v1/voices", get(proxy::handle_list_voices))
-        .route("/v1/images/generations", post(proxy::handle_images_generations))
-        .route("/v1/images/edits", post(proxy::handle_images_edits))
-        .route("/v1/videos/generations", post(proxy::handle_videos_generations))
-        .route("/v1/videos/generations/{id}", get(proxy::handle_videos_status))
+        .route(
+            "/v1/images/generations",
+            post(proxy::handle_images_generations),
+        )
+        .route(
+            "/v1/videos/generations",
+            post(proxy::handle_videos_generations),
+        )
+        .route(
+            "/v1/videos/generations/{id}",
+            get(proxy::handle_videos_status),
+        )
+        .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
+        // Inference routes allow permissive CORS for browser harnesses; admin routes stay same-origin
         .layer(CorsLayer::permissive());
 
-    Router::new()
+    // The console, its auth endpoints, and `/metrics` accept small JSON bodies only.
+    let console_routes = Router::new()
         .route("/", get(admin_api::serve_index))
         .route("/api/auth/login", post(admin_api::handle_login))
         .route("/api/auth/logout", post(admin_api::handle_logout))
@@ -390,8 +483,12 @@ fn build_router(state: Arc<proxy::AppState>) -> Router {
         .route("/api/admin/logs/{request_id}/body", get(admin_api::handle_get_body))
         .route("/api/admin/inspector/stream", get(admin_api::handle_inspector_stream))
         .route("/metrics", get(admin_api::handle_metrics))
+        .layer(DefaultBodyLimit::max(4 * 1024 * 1024));
+
+    Router::new()
+        .merge(heavy_inference_routes)
         .merge(inference_routes)
-        .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
+        .merge(console_routes)
         .with_state(state)
 }
 
@@ -522,7 +619,8 @@ mod router_tests {
 
     #[tokio::test]
     async fn metrics_render_the_backend_name_and_carry_no_secrets() {
-        let env = TestEnv::new().await;
+        let mut env = TestEnv::new().await;
+        env.set_metrics_token(Some("prom-secret".to_string()));
         let body = json!({"model": "alpha", "messages": [{"role": "user", "content": "hi"}]});
         status_of(
             env.state.clone(),
@@ -530,7 +628,8 @@ mod router_tests {
         )
         .await;
 
-        let (status, text) = status_of(env.state.clone(), get_req("/metrics", None)).await;
+        let (status, text) = status_of(env.state.clone(), get_req("/metrics", Some("prom-secret")))
+            .await;
         assert_eq!(status, StatusCode::OK);
         assert!(text.contains("uem_requests_total{client=\"restricted\",backend=\"mock-a\",model=\"alpha\""));
         assert!(text.contains("uem_request_duration_ms_count{client=\"restricted\",backend=\"mock-a\",model=\"alpha\"}"));
@@ -591,7 +690,7 @@ mod router_tests {
 
     /// The shutdown drain returns as soon as the last stream ends, and reports a timeout while a
     /// stream is still open.
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn drain_reports_active_streams() {
         let env = TestEnv::new().await;
         let budget = std::time::Duration::from_millis(50);
@@ -640,5 +739,123 @@ mod router_tests {
         .await;
         assert!(seen, "no 499 client_disconnected row recorded");
         assert!(env.mock.was_cancelled(), "the upstream read kept running");
+    }
+
+    /// A client key is a valid credential, but not an admin credential.
+    #[tokio::test]
+    async fn client_keys_cannot_use_admin_routes() {
+        let env = TestEnv::new().await;
+        let (status, _) = status_of(
+            env.state.clone(),
+            get_req("/api/admin/status", Some(&env.client_key)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, _) =
+            status_of(env.state.clone(), get_req("/api/admin/status", Some(&env.admin_key))).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = status_of(
+            env.state.clone(),
+            get_req("/api/admin/status", Some("not-a-real-key")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// The 128 MiB body limit covers only the two file-upload routes. Every other inference
+    /// route keeps 16 MiB and the console keeps 4 MiB.
+    #[tokio::test]
+    async fn body_limits_are_scoped() {
+        let env = TestEnv::new().await;
+        let big = vec![b'x'; 17 * 1024 * 1024];
+
+        let (status, _) = status_of(
+            env.state.clone(),
+            post_bytes(
+                "/v1/chat/completions",
+                Some(&env.client_key),
+                "application/json",
+                big.clone(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+
+        let (status, _) = status_of(
+            env.state.clone(),
+            post_bytes(
+                "/api/admin/settings",
+                Some(&env.admin_key),
+                "application/json",
+                big.clone(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+
+        // The same body passes the 128 MiB upload limit. It is not a multipart form, so the
+        // handler answers 400 only after the limit check let the body through.
+        let (status, text) = status_of(
+            env.state.clone(),
+            post_bytes(
+                "/v1/audio/transcriptions",
+                Some(&env.client_key),
+                "multipart/form-data; boundary=x",
+                big,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+    }
+
+    /// `/metrics` answers 404 while `UEM_METRICS_TOKEN` is unset. With a token set, an
+    /// unauthenticated caller answers 401.
+    #[tokio::test]
+    async fn metrics_requires_token() {
+        let env = TestEnv::new().await;
+        for token in [None, Some("anything")] {
+            let (status, _) = status_of(env.state.clone(), get_req("/metrics", token)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+
+        let mut env = TestEnv::new().await;
+        env.set_metrics_token(Some("prom-secret".to_string()));
+        let (status, _) = status_of(env.state.clone(), get_req("/metrics", None)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = status_of(env.state.clone(), get_req("/metrics", Some("wrong"))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, text) =
+            status_of(env.state.clone(), get_req("/metrics", Some("prom-secret"))).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert!(text.contains("uem_"), "{text}");
+    }
+
+    /// Login accepts three attempts per address and username in one window, then answers 429.
+    /// A second username keeps its own window.
+    #[tokio::test]
+    async fn login_rate_limit_blocks_the_next_attempt() {
+        let env = TestEnv::new().await;
+        let attempt = |username: &'static str| {
+            post_json(
+                "/api/auth/login",
+                None,
+                json!({"username": username, "password": "wrong-password"}),
+            )
+        };
+
+        for i in 1..=3 {
+            let (status, _) = status_of(env.state.clone(), attempt("admin")).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "attempt {i}");
+        }
+        let res = send(env.state.clone(), attempt("admin")).await;
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        let wait = header_value(&res, "retry-after").expect("retry-after header");
+        let secs: u64 = wait.parse().expect("retry-after must be a number");
+        assert!((1..=60).contains(&secs), "retry-after = {wait}");
+
+        let (status, _) = status_of(env.state.clone(), attempt("other")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 }

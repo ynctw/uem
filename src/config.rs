@@ -20,6 +20,12 @@ pub struct RuntimeConfig {
     pub upstream_read_timeout_secs: u64,
     /// Maximum concurrent streaming pumps.
     pub max_inflight_streams: usize,
+    /// Login attempts accepted per source address and username in one 60-second window.
+    pub login_rate_per_min: usize,
+    /// File that holds generated bootstrap credentials.
+    pub bootstrap_secrets_file: PathBuf,
+    /// Also print generated bootstrap credentials to the log.
+    pub bootstrap_log_secrets: bool,
     pub poll_interval_seconds: u64,
     pub tls_cert_file: Option<PathBuf>,
     pub tls_key_file: Option<PathBuf>,
@@ -69,6 +75,12 @@ impl RuntimeConfig {
                 .clamp(0, 86_400),
             max_inflight_streams: env_u64("UEM_MAX_INFLIGHT_STREAMS", 256).clamp(1, 100_000)
                 as usize,
+            login_rate_per_min: env_u64("UEM_LOGIN_RATE_PER_MIN", 10).clamp(1, 10_000) as usize,
+            bootstrap_secrets_file: env_path(
+                "UEM_BOOTSTRAP_SECRETS_FILE",
+                "/data/bootstrap-credentials.txt",
+            ),
+            bootstrap_log_secrets: env_bool("UEM_BOOTSTRAP_LOG_SECRETS"),
             poll_interval_seconds: env_u64("UEM_POLL_INTERVAL_SECONDS", 30),
             tls_cert_file: env_str("UEM_TLS_CERT_FILE").map(PathBuf::from),
             tls_key_file: env_str("UEM_TLS_KEY_FILE").map(PathBuf::from),
@@ -96,6 +108,9 @@ impl RuntimeConfig {
             upstream_nonstream_timeout_secs: 600,
             upstream_read_timeout_secs: 0,
             max_inflight_streams: 32,
+            login_rate_per_min: 3,
+            bootstrap_secrets_file: root.join("data").join("bootstrap-credentials.txt"),
+            bootstrap_log_secrets: false,
             poll_interval_seconds: 30,
             tls_cert_file: None,
             tls_key_file: None,

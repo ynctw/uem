@@ -13,7 +13,7 @@ use crate::telemetry::{
     MIN_POLL_SECONDS,
 };
 use axum::{
-    extract::{Path, Query, State},
+    extract::{ConnectInfo, Path, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
@@ -25,8 +25,11 @@ use chrono::Utc;
 use rust_embed::RustEmbed;
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
-use std::sync::Arc;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
 
@@ -47,6 +50,11 @@ fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<String, Respon
             if rec.role == "admin" {
                 return Ok(format!("key:{}", rec.name));
             }
+            // A valid client key is not an admin credential.
+            return Err(err(
+                StatusCode::FORBIDDEN,
+                "client keys cannot use admin routes",
+            ));
         }
         return Err(err(StatusCode::UNAUTHORIZED, "invalid admin bearer token"));
     }
@@ -63,6 +71,85 @@ fn err(status: StatusCode, msg: &str) -> Response {
     (status, Json(json!({ "error": msg }))).into_response()
 }
 
+// ---- Login rate limiting ----
+
+/// Sliding-window limiter for login attempts. One window covers one client
+/// address and one username. A window holds at most `per_min` attempts and
+/// spans 60 seconds. Every call removes expired entries first, so the map
+/// cannot grow without bound.
+pub struct LoginRateLimit {
+    windows: Mutex<HashMap<String, VecDeque<Instant>>>,
+    per_min: usize,
+}
+
+impl LoginRateLimit {
+    pub fn new(per_min: usize) -> Self {
+        Self {
+            windows: Mutex::new(HashMap::new()),
+            per_min: per_min.max(1),
+        }
+    }
+
+    /// Records one attempt. Returns `None` when the attempt is allowed. Returns
+    /// the remaining wait in whole seconds when the window is already full. A
+    /// rejected attempt does not extend the window.
+    pub fn check(&self, key: &str) -> Option<u64> {
+        let mut map = self
+            .windows
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = Instant::now();
+        let window = Duration::from_secs(60);
+        map.retain(|_, attempts| {
+            while attempts.front().is_some_and(|t| now.duration_since(*t) >= window) {
+                attempts.pop_front();
+            }
+            !attempts.is_empty()
+        });
+        if let Some(attempts) = map.get(key) {
+            if attempts.len() >= self.per_min {
+                let age = now.duration_since(*attempts.front().unwrap_or(&now));
+                return Some(window.saturating_sub(age).as_secs().clamp(1, 60));
+            }
+        }
+        map.entry(key.to_string()).or_default().push_back(now);
+        None
+    }
+}
+
+/// Best-known source address for a request. A deployment behind a reverse proxy
+/// sets `X-Forwarded-For`. The gateway trusts the first entry. Without a proxy,
+/// the socket address is used.
+fn client_addr(conn: Option<&ConnectInfo<SocketAddr>>, headers: &HeaderMap) -> String {
+    if let Some(first) = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+    {
+        if !first.is_empty() {
+            return first.to_string();
+        }
+    }
+    if let Some(c) = conn {
+        return c.0.ip().to_string();
+    }
+    headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn rate_limited(wait_secs: u64) -> Response {
+    let mut resp = err(StatusCode::TOO_MANY_REQUESTS, "too many login attempts");
+    if let Ok(v) = HeaderValue::from_str(&wait_secs.to_string()) {
+        resp.headers_mut().insert("retry-after", v);
+    }
+    resp
+}
+
 // ---- Auth endpoints ----
 
 #[derive(Deserialize)]
@@ -73,11 +160,30 @@ pub struct LoginReq {
 
 pub async fn handle_login(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    conn: Option<ConnectInfo<SocketAddr>>,
     Json(req): Json<LoginReq>,
 ) -> Response {
-    // Cap concurrent Argon2 verifications to protect CPU/RAM from login-flood DoS
-    let Ok(_permit) = state.login_semaphore.clone().acquire_owned().await else {
-        return err(StatusCode::SERVICE_UNAVAILABLE, "login unavailable");
+    // Guard against password guessing. One 60-second window per address and
+    // username pair.
+    let key = format!(
+        "{}|{}",
+        client_addr(conn.as_ref(), &headers),
+        req.username
+    );
+    if let Some(wait) = state.login_limit.check(&key) {
+        tracing::info!(target: "uem::auth", "login rejected by rate limit for {key}");
+        return rate_limited(wait);
+    }
+
+    // Cap concurrent Argon2 verifications to protect CPU/RAM from login-flood DoS.
+    // A caller that waits more than 5 seconds for a slot gets 503.
+    let wait =
+        tokio::time::timeout(Duration::from_secs(5), state.login_semaphore.clone().acquire_owned())
+            .await;
+    let Ok(Ok(_permit)) = wait else {
+        tracing::warn!(target: "uem::auth", "login verification queue is full");
+        return err(StatusCode::SERVICE_UNAVAILABLE, "login busy, retry later");
     };
 
     let hash_opt = state.db.get_admin_password_hash(&req.username);
@@ -170,6 +276,25 @@ pub async fn handle_change_password(
             "password must be at least 8 characters",
         );
     }
+    // The account whose password changes is the identity the caller authenticated as. For a
+    // session, the body cannot point at a different account.
+    let target_user = match actor.strip_prefix("user:") {
+        Some(subject) => {
+            if !req.username.trim().is_empty() && req.username != subject {
+                return err(
+                    StatusCode::FORBIDDEN,
+                    "a session can only change its own account password",
+                );
+            }
+            subject.to_string()
+        }
+        None => {
+            if req.username.trim().is_empty() {
+                return err(StatusCode::BAD_REQUEST, "username is required");
+            }
+            req.username.clone()
+        }
+    };
     // Session-authenticated browser users must confirm current_password
     if actor.starts_with("user:") {
         let Some(cur_pw) = req.current_password.clone() else {
@@ -178,7 +303,7 @@ pub async fn handle_change_password(
         let Ok(_permit) = state.login_semaphore.clone().acquire_owned().await else {
             return err(StatusCode::SERVICE_UNAVAILABLE, "auth unavailable");
         };
-        let Some(cur_hash) = state.db.get_admin_password_hash(&req.username) else {
+        let Some(cur_hash) = state.db.get_admin_password_hash(&target_user) else {
             return err(StatusCode::NOT_FOUND, "user not found");
         };
         let valid = tokio::task::spawn_blocking(move || verify_password(&cur_pw, &cur_hash))
@@ -189,7 +314,7 @@ pub async fn handle_change_password(
         }
     }
     let db = state.db.clone();
-    let user = req.username.clone();
+    let user = target_user.clone();
     let new_pw = req.new_password.clone();
     let res = tokio::task::spawn_blocking(move || db.update_admin_password(&user, &new_pw))
         .await
@@ -201,7 +326,7 @@ pub async fn handle_change_password(
             state.telemetry.record_audit(
                 "admin",
                 &actor,
-                &format!("changed password for {} (sessions rotated)", req.username),
+                &format!("changed password for {target_user} (sessions rotated)"),
             );
             Json(json!({ "ok": true })).into_response()
         }
@@ -908,11 +1033,14 @@ pub async fn handle_inspector_stream(
 // ---- Prometheus /metrics ----
 
 pub async fn handle_metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Some(ref expected) = state.config.metrics_bearer_token {
-        let got = extract_bearer(&headers).unwrap_or_default();
-        if !constant_time_eq(got.as_bytes(), expected.as_bytes()) {
-            return err(StatusCode::UNAUTHORIZED, "invalid metrics bearer token");
-        }
+    // The rendered text names clients, backends, and models. Without a configured token, any caller
+    // could read that inventory, so the endpoint does not exist for them.
+    let Some(expected) = state.config.metrics_bearer_token.as_deref() else {
+        return err(StatusCode::NOT_FOUND, "not found");
+    };
+    let got = extract_bearer(&headers).unwrap_or_default();
+    if !constant_time_eq(got.as_bytes(), expected.as_bytes()) {
+        return err(StatusCode::UNAUTHORIZED, "invalid metrics bearer token");
     }
     let body = state.telemetry.render_prometheus();
     (

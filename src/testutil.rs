@@ -329,6 +329,7 @@ impl TestEnv {
             interceptor: old.interceptor.clone(),
             settings_notify: old.settings_notify.clone(),
             login_semaphore: old.login_semaphore.clone(),
+            login_limit: old.login_limit.clone(),
             inflight_streams: old.inflight_streams.clone(),
             inflight_notify: old.inflight_notify.clone(),
             stream_slots: old.stream_slots.clone(),
@@ -407,8 +408,10 @@ impl TestEnv {
         let router: Arc<dyn RouteResolver> =
             Arc::new(DeterministicRouteResolver { db: db.clone() });
         let interceptor: Arc<dyn TrafficInterceptor> = Arc::new(NoopInterceptor);
+        let cfg = RuntimeConfig::for_test(&dir);
+        let login_limit = Arc::new(crate::admin_api::LoginRateLimit::new(cfg.login_rate_per_min));
         let state = Arc::new(AppState {
-            config: RuntimeConfig::for_test(&dir),
+            config: cfg,
             db: db.clone(),
             telemetry: telemetry.clone(),
             http,
@@ -416,6 +419,7 @@ impl TestEnv {
             interceptor,
             settings_notify: Arc::new(Notify::new()),
             login_semaphore: Arc::new(Semaphore::new(4)),
+            login_limit,
             inflight_streams: Arc::new(AtomicUsize::new(0)),
             inflight_notify: Arc::new(Notify::new()),
             stream_slots: Arc::new(Semaphore::new(32)),
