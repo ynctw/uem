@@ -201,6 +201,9 @@ pub struct DynamicSettings {
 pub struct ConfigSnapshot {
     pub session_secret: String,
     pub settings: DynamicSettings,
+    /// Open WebUI integration config. Part of the snapshot so no read of it needs the connection
+    /// lock.
+    pub owu: OwuConfig,
     pub backends: Vec<Backend>,
     pub discovered_models: Vec<DiscoveredModel>,
     pub discovered_voices: Vec<DiscoveredVoice>,
@@ -407,6 +410,7 @@ impl ConfigDb {
             .map_err(|e| format!("missing session_secret: {e}"))?;
 
         let settings = Self::read_dynamic_settings_locked(conn);
+        let owu = Self::read_owu_config_locked(conn);
         let backends = Self::read_backends_locked(conn)?;
         let discovered_models = Self::read_discovered_models_locked(conn)?;
         let discovered_voices = Self::read_discovered_voices_locked(conn)?;
@@ -465,6 +469,7 @@ impl ConfigDb {
         Ok(ConfigSnapshot {
             session_secret,
             settings,
+            owu,
             backends,
             discovered_models,
             discovered_voices,
@@ -744,22 +749,10 @@ impl ConfigDb {
         cfg
     }
 
+    /// Reads the Open WebUI config from the snapshot, so no caller needs the connection lock.
+    /// Both writers below reload the snapshot, so a write is visible immediately.
     pub fn get_owu_config(&self) -> OwuConfig {
-        let Ok(conn) = self.lock_conn() else {
-            return OwuConfig {
-                enabled: false,
-                base_url: "http://open-webui:8080".to_string(),
-                api_key: String::new(),
-                has_api_key: false,
-                clear_api_key: false,
-                client_id: None,
-                compact_ratio: 1.0,
-                sync_capabilities: true,
-                last_sync_at: None,
-                last_sync_status: None,
-            };
-        };
-        Self::read_owu_config_locked(&conn)
+        self.snapshot().owu.clone()
     }
 
     /// Saves OWU config atomically under a single DB lock.
@@ -799,6 +792,8 @@ impl ConfigDb {
             params![Self::serialize_owu_storage(&merged)?],
         )
         .map_err(|e| e.to_string())?;
+        drop(conn);
+        self.reload_snapshot()?;
         Ok(merged)
     }
 
@@ -825,6 +820,8 @@ impl ConfigDb {
                 "INSERT OR REPLACE INTO kv_settings (key, value) VALUES ('owu_config', ?1)",
                 params![encoded],
             );
+            drop(conn);
+            let _ = self.reload_snapshot();
         }
     }
 
