@@ -75,6 +75,11 @@ pub trait TrafficInterceptor: Send + Sync {
         false
     }
 
+    /// Called after routing and after the model, voice, and parameter merge. The `body` UEM
+    /// passes is the final payload for JSON requests. An `Allow(Some(payload))` return value is
+    /// forwarded unchanged: it is the last word on the request body. For multipart requests UEM
+    /// has no whole-body value; a returned object's scalar keys are applied as forced fields and
+    /// override every other source.
     async fn pre_forward(
         &self,
         _ctx: &RouteRequestContext,

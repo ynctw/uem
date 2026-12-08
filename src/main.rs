@@ -747,6 +747,69 @@ mod router_tests {
         assert!(vid_rows.iter().any(|r| r.status == 400));
     }
 
+    /// `pre_forward` runs after routing and the parameter merge, and the payload it returns is
+    /// forwarded unchanged.
+    #[tokio::test]
+    async fn pre_forward_sees_final_params_and_wins() {
+        struct SpyInterceptor {
+            seen: std::sync::Mutex<Option<serde_json::Value>>,
+        }
+        #[async_trait::async_trait]
+        impl crate::traits::TrafficInterceptor for SpyInterceptor {
+            fn needs_body(&self) -> bool {
+                true
+            }
+            async fn pre_forward(
+                &self,
+                _ctx: &crate::traits::RouteRequestContext,
+                _decision: &crate::traits::RouteDecision,
+                body: Option<&serde_json::Value>,
+            ) -> crate::traits::InterceptAction {
+                *self.seen.lock().unwrap() = body.cloned();
+                let mut modified = body.cloned().unwrap_or_else(|| json!({}));
+                modified["temperature"] = json!(0.11);
+                crate::traits::InterceptAction::Allow(Some(modified))
+            }
+        }
+
+        let env = TestEnv::new().await;
+        let owner = env.add_client("merged", false);
+        env.db
+            .upsert_client_exposure(crate::db::ClientModelExposure {
+                id: String::new(),
+                client_id: owner.id.clone(),
+                model_name: "alpha".to_string(),
+                backend_id: Some(env.backend_id.clone()),
+                upstream_model: Some("alpha".to_string()),
+                input_modalities: vec!["text".to_string()],
+                output_modalities: vec!["text".to_string()],
+                supported_parameters: vec![],
+                context_override: Some(4096),
+                param_overrides: json!({"max_tokens": 77}),
+                enabled: true,
+            })
+            .unwrap();
+        let key = env.new_client_key("merged-key", &owner.id);
+
+        let spy = std::sync::Arc::new(SpyInterceptor {
+            seen: std::sync::Mutex::new(None),
+        });
+        let state = env.state_with_interceptor(spy.clone());
+
+        let body = json!({"model": "alpha", "messages": [{"role": "user", "content": "hi"}]});
+        let (status, _) =
+            status_of(state, post_json("/v1/chat/completions", Some(&key), body)).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let seen = spy.seen.lock().unwrap().clone().expect("payload seen");
+        assert_eq!(seen["model"], "alpha", "sees the routed model");
+        assert_eq!(seen["max_tokens"], 77, "sees the merged defaults");
+
+        let sent = env.mock.last_body_json();
+        assert_eq!(sent["temperature"], 0.11, "the returned payload wins");
+        assert_eq!(sent["max_tokens"], 77);
+    }
+
     #[tokio::test]
     async fn metrics_render_the_backend_name_and_carry_no_secrets() {
         let mut env = TestEnv::new().await;
