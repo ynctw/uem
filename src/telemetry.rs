@@ -86,7 +86,7 @@ struct MetricsState {
 }
 
 enum WriterCmd {
-    RecordRequest(RequestLogEntry, Option<BodyCapture>),
+    RecordRequest(Box<RequestLogEntry>, Option<Box<BodyCapture>>),
     RecordAudit {
         ts: String,
         category: String,
@@ -192,7 +192,7 @@ impl TelemetryStore {
                     match cmd {
                         WriterCmd::RecordRequest(entry, body) => {
                             if let Ok(conn) = writer_conn.lock() {
-                                write_request_row(&conn, &entry, body.as_ref(), max_bodies);
+                                write_request_row(&conn, &entry, body.as_deref(), max_bodies);
                             }
                         }
                         WriterCmd::RecordAudit {
@@ -281,7 +281,7 @@ impl TelemetryStore {
 
         if self
             .writer_tx
-            .try_send(WriterCmd::RecordRequest(entry.clone(), body))
+            .try_send(WriterCmd::RecordRequest(Box::new(entry.clone()), body.map(Box::new)))
             .is_err()
         {
             self.dropped_writes.fetch_add(1, Ordering::Relaxed);

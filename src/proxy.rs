@@ -930,7 +930,7 @@ pub async fn proxy_json_endpoint(
                     Err(e) => {
                         stream_err = Some(format!("upstream stream error: {e}"));
                         let _ = tx
-                            .send(Err(std::io::Error::new(std::io::ErrorKind::Other, e)))
+                            .send(Err(std::io::Error::other(e)))
                             .await;
                         break;
                     }
@@ -1184,7 +1184,8 @@ pub async fn proxy_multipart_endpoint(
     let start = Instant::now();
     let ts = Utc::now().to_rfc3339();
 
-    let mut fields: Vec<(String, Option<String>, Option<String>, Vec<u8>)> = Vec::new();
+    type MultipartField = (String, Option<String>, Option<String>, Vec<u8>);
+    let mut fields: Vec<MultipartField> = Vec::new();
     let mut requested_model = String::new();
 
     loop {
@@ -1467,7 +1468,7 @@ pub async fn proxy_multipart_endpoint(
                 Err(e) => {
                     stream_err = Some(format!("upstream stream error: {e}"));
                     let _ = tx
-                        .send(Err(std::io::Error::new(std::io::ErrorKind::Other, e)))
+                        .send(Err(std::io::Error::other(e)))
                         .await;
                     break;
                 }
@@ -1736,7 +1737,7 @@ pub async fn handle_videos_status(
                         Err(e) => {
                             stream_err = Some(format!("upstream stream error: {e}"));
                             let _ = tx
-                                .send(Err(std::io::Error::new(std::io::ErrorKind::Other, e)))
+                                .send(Err(std::io::Error::other(e)))
                                 .await;
                             break;
                         }

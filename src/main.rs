@@ -43,7 +43,7 @@ enum TopCommand {
         #[arg(long, env = "UEM_CUSTOM_CA_BUNDLE")]
         ca_bundle: Option<PathBuf>,
         #[command(subcommand)]
-        cmd: cli::CtlCommand,
+        cmd: Box<cli::CtlCommand>,
     },
 }
 
@@ -65,7 +65,7 @@ async fn main() {
             ca_bundle,
             cmd,
         } => {
-            if let Err(e) = cli::run_ctl(&url, &token, ca_bundle.as_deref(), cmd).await {
+            if let Err(e) = cli::run_ctl(&url, &token, ca_bundle.as_deref(), *cmd).await {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }
