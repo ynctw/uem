@@ -380,6 +380,7 @@ pub async fn handle_status(State(state): State<Arc<AppState>>, headers: HeaderMa
         "custom_ca_enabled": state.config.custom_ca_bundle.is_some(),
         "settings": snap.settings,
         "owu": state.db.get_owu_config(),
+        "defaults": crate::defaults::defaults_json(),
         "backends_count": snap.backends.len(),
         "discovered_models_count": snap.discovered_models.len(),
         "clients_count": snap.clients.len(),

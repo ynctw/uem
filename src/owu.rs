@@ -346,17 +346,6 @@ fn normalize_owu_model_form(item: &Value, id: &str) -> Value {
     form
 }
 
-fn default_modalities_for_discovered(modality: &str) -> (Vec<String>, Vec<String>) {
-    match modality {
-        "embedding" => (vec!["text".into()], vec!["text".into()]),
-        "tts" => (vec!["text".into()], vec!["audio".into()]),
-        "asr" => (vec!["audio".into()], vec!["text".into()]),
-        "image" => (vec!["text".into(), "image".into()], vec!["image".into()]),
-        "video" => (vec!["text".into(), "image".into()], vec!["video".into()]),
-        _ => (vec!["text".into(), "image".into()], vec!["text".into()]),
-    }
-}
-
 fn collect_sync_targets(
     db: &ConfigDb,
     cfg: &crate::db::OwuConfig,
@@ -470,7 +459,7 @@ fn collect_sync_targets(
             }
             if let Some(ctx) = d.context_length {
                 let thresh = ((ctx as f64) * ratio).round() as i64;
-                let (in_m, out_m) = default_modalities_for_discovered(&d.modality);
+                let (in_m, out_m) = crate::defaults::modalities_for_modality(&d.modality);
                 out.entry(d.upstream_id.clone())
                     .or_insert_with(|| (thresh, in_m, out_m));
             }
@@ -528,7 +517,7 @@ mod tests {
 
     #[test]
     fn embedding_model_never_gets_vision() {
-        let (in_m, out_m) = default_modalities_for_discovered("embedding");
+        let (in_m, out_m) = crate::defaults::modalities_for_modality("embedding");
         assert!(!in_m.iter().any(|m| m == "image"));
         assert_eq!(out_m, vec!["text"]);
     }

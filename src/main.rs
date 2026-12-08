@@ -3,6 +3,7 @@ mod auth;
 mod cli;
 mod config;
 mod db;
+mod defaults;
 mod discovery;
 mod owu;
 mod proxy;

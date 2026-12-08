@@ -319,6 +319,11 @@ let sse = null;
 const MAX_LIVE_ITEMS = 100;
 const cache = { backends: [], aliases: [], voices: [], clients: [], exposures: [] };
 let lastSettings = {};
+// Catalogue defaults come from /api/admin/status so the GUI cannot drift from the server.
+let serverDefaults = {};
+const defSup = () => (serverDefaults.supported_parameters || ['temperature','top_p','max_tokens','stop','seed','tools','tool_choice']).join(',');
+const defIn = () => (serverDefaults.input_modalities || ['text','image']).join(',');
+const defOut = () => (serverDefaults.output_modalities || ['text']).join(',');
 
 function toast(msg, ok = true) {
   const el = document.getElementById('toast');
@@ -484,9 +489,9 @@ document.getElementById('btnResetAlias').addEventListener('click', () => {
   ['aId','aName','aUpstream','aCtx'].forEach(i => document.getElementById(i).value = '');
   document.getElementById('aBackend').selectedIndex = 0;
   document.getElementById('aModality').value = 'text';
-  document.getElementById('aInMod').value = 'text,image';
-  document.getElementById('aOutMod').value = 'text';
-  document.getElementById('aSupParams').value = 'temperature,top_p,max_tokens,stop,seed,tools,tool_choice';
+  document.getElementById('aInMod').value = defIn();
+  document.getElementById('aOutMod').value = defOut();
+  document.getElementById('aSupParams').value = defSup();
   document.getElementById('aParams').value = '{}';
   document.getElementById('aEnabled').checked = true;
 });
@@ -507,9 +512,9 @@ document.getElementById('btnResetExposure').addEventListener('click', () => {
   ['eId','eModel','eUpstream','eCtx'].forEach(i => document.getElementById(i).value = '');
   document.getElementById('eClient').selectedIndex = 0;
   document.getElementById('eBackend').selectedIndex = 0;
-  document.getElementById('eInMod').value = 'text,image';
-  document.getElementById('eOutMod').value = 'text';
-  document.getElementById('eSupParams').value = 'temperature,top_p,max_tokens,stop,seed,tools,tool_choice';
+  document.getElementById('eInMod').value = defIn();
+  document.getElementById('eOutMod').value = defOut();
+  document.getElementById('eSupParams').value = defSup();
   document.getElementById('eOverrides').value = '{}';
   document.getElementById('eEnabled').checked = true;
 });
@@ -644,6 +649,7 @@ async function refreshAll() {
   const owu = st.data.owu || {};
   const sett = st.data.settings || {};
   if (!st.error) lastSettings = sett;
+  if (st.data.defaults) serverDefaults = st.data.defaults;
   document.getElementById('owuEnabled').checked = !!owu.enabled;
   document.getElementById('owuCaps').checked = !!owu.sync_capabilities;
   document.getElementById('owuClearKey').checked = false;
