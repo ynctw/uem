@@ -75,6 +75,7 @@
     </nav>
 
     <main>
+      <div id="loadErr" class="card hidden" style="border-color:var(--err); color:var(--err)"></div>
       <section id="tab-overview">
         <div class="grid2">
           <div class="card">
@@ -94,7 +95,7 @@
               <label class="muted">Compact Ratio (0.1-1.0):</label>
               <input id="owuRatio" type="number" step="0.05" min="0.1" max="1.0" value="1.0" style="width:90px" />
               <label class="muted">Client Profile ID (optional):</label>
-              <input id="owuClient" placeholder="leave blank for all" style="flex:1" />
+              <select id="owuClient" style="flex:1"></select>
             </div>
             <div class="row">
               <button class="btn" id="btnSaveOwu">Save OWU Config</button>
@@ -108,9 +109,9 @@
             <h2>Telemetry &amp; Flush Settings</h2>
             <div class="row">
               <label><input type="checkbox" id="setCapture" /> Global Capture Bodies</label>
-              <label class="muted">Flush (min):</label><input id="setFlush" type="number" min="1" max="43200" value="720" style="width:85px" />
-              <label class="muted">Archive (days):</label><input id="setArchive" type="number" min="1" max="3650" value="30" style="width:75px" />
-              <label class="muted">Poll (sec):</label><input id="setPoll" type="number" min="5" max="86400" value="30" style="width:75px" />
+              <label class="muted">Flush (min):</label><input id="setFlush" type="number" min="1" max="43200" style="width:85px" />
+              <label class="muted">Archive (days):</label><input id="setArchive" type="number" min="1" max="3650" style="width:75px" />
+              <label class="muted">Poll (sec):</label><input id="setPoll" type="number" min="5" max="86400" style="width:75px" />
               <button class="btn" id="btnSaveSettings">Save</button>
             </div>
           </div>
@@ -173,7 +174,7 @@
           <div class="row">
             <input type="hidden" id="aId" />
             <input id="aName" placeholder="Alias (e.g. flash-next)" />
-            <input id="aBackend" placeholder="Backend ID" />
+            <select id="aBackend"></select>
             <input id="aUpstream" placeholder="Upstream model ID" />
             <select id="aModality">
               <option value="text">text</option><option value="embedding">embedding</option>
@@ -199,7 +200,7 @@
           <div class="row">
             <input type="hidden" id="vId" />
             <input id="vAlias" placeholder="Custom voice (e.g. narrator)" />
-            <input id="vBackend" placeholder="TTS Backend ID" />
+            <select id="vBackend"></select>
             <input id="vUpstream" placeholder="Upstream voice (e.g. af_sky+af_bella)" style="flex:1" />
             <input id="vModel" placeholder="Upstream model (optional)" />
             <label><input type="checkbox" id="vEnabled" checked /> Enabled</label>
@@ -232,9 +233,9 @@
           <h2>Per-Client Model Exposure &amp; Metadata Enrichment</h2>
           <div class="row">
             <input type="hidden" id="eId" />
-            <input id="eClient" placeholder="Client ID" />
+            <select id="eClient"></select>
             <input id="eModel" placeholder="Exposed Model/Alias Name" />
-            <input id="eBackend" placeholder="Backend ID (optional)" />
+            <select id="eBackend"></select>
             <input id="eUpstream" placeholder="Upstream model (optional)" />
             <input id="eCtx" type="number" placeholder="n_ctx override" style="width:130px" />
           </div>
@@ -248,7 +249,7 @@
             <button class="btn sec" id="btnResetExposure">New</button>
           </div>
           <div class="row">
-            <input id="expClientFilter" placeholder="Filter exposures by Client ID" style="width:260px" />
+            <select id="expClientFilter" style="width:260px"></select>
           </div>
           <table><thead><tr><th>Client ID</th><th>Model</th><th>Enabled</th><th>In / Out</th><th>n_ctx</th><th>Overrides</th><th></th></tr></thead>
             <tbody id="exposuresTbody"></tbody></table>
@@ -261,7 +262,7 @@
           <div class="row">
             <input id="kName" placeholder="Key label (e.g. owu-prod, cosmos-agent)" />
             <select id="kRole"><option value="client">client</option><option value="admin">admin</option></select>
-            <input id="kClientId" placeholder="Client ID (required for client role)" style="flex:1" />
+            <select id="kClientId" style="flex:1"></select>
             <button class="btn" id="btnCreateKey">Generate Key</button>
           </div>
           <div id="newKeyBox" class="hidden card" style="border-color:var(--ok)">
@@ -317,6 +318,7 @@
 let sse = null;
 const MAX_LIVE_ITEMS = 100;
 const cache = { backends: [], aliases: [], voices: [], clients: [], exposures: [] };
+let lastSettings = {};
 
 function toast(msg, ok = true) {
   const el = document.getElementById('toast');
@@ -418,7 +420,7 @@ document.body.addEventListener('click', (ev) => {
     if (!a) return;
     document.getElementById('aId').value = a.id;
     document.getElementById('aName').value = a.alias_name;
-    document.getElementById('aBackend').value = a.backend_id;
+    setFkValue(document.getElementById('aBackend'), a.backend_id);
     document.getElementById('aUpstream').value = a.upstream_model;
     document.getElementById('aModality').value = a.modality;
     document.getElementById('aCtx').value = a.context_override ?? '';
@@ -434,7 +436,7 @@ document.body.addEventListener('click', (ev) => {
     if (!v) return;
     document.getElementById('vId').value = v.id;
     document.getElementById('vAlias').value = v.alias_name;
-    document.getElementById('vBackend').value = v.backend_id;
+    setFkValue(document.getElementById('vBackend'), v.backend_id);
     document.getElementById('vUpstream').value = v.upstream_voice;
     document.getElementById('vModel').value = v.upstream_model || '';
     document.getElementById('vEnabled').checked = !!v.enabled;
@@ -446,6 +448,7 @@ document.body.addEventListener('click', (ev) => {
     document.getElementById('cId').value = c.id;
     document.getElementById('cName').value = c.name;
     document.getElementById('cDesc').value = c.description || '';
+    document.getElementById('cDesc').dataset.pristine = '1';
     document.getElementById('cAllowAll').checked = !!c.allow_all_models;
     document.getElementById('cCapture').checked = !!c.capture_bodies;
     document.getElementById('cEnabled').checked = !!c.enabled;
@@ -456,9 +459,9 @@ document.body.addEventListener('click', (ev) => {
     const e = cache.exposures.find(x => x.id === id);
     if (!e) return;
     document.getElementById('eId').value = e.id;
-    document.getElementById('eClient').value = e.client_id;
+    setFkValue(document.getElementById('eClient'), e.client_id);
     document.getElementById('eModel').value = e.model_name;
-    document.getElementById('eBackend').value = e.backend_id || '';
+    setFkValue(document.getElementById('eBackend'), e.backend_id || '');
     document.getElementById('eUpstream').value = e.upstream_model || '';
     document.getElementById('eCtx').value = e.context_override ?? '';
     document.getElementById('eInMod').value = (e.input_modalities || []).join(',');
@@ -478,7 +481,8 @@ document.getElementById('btnResetBackend').addEventListener('click', () => {
   document.getElementById('bEnabled').checked = true;
 });
 document.getElementById('btnResetAlias').addEventListener('click', () => {
-  ['aId','aName','aBackend','aUpstream','aCtx'].forEach(i => document.getElementById(i).value = '');
+  ['aId','aName','aUpstream','aCtx'].forEach(i => document.getElementById(i).value = '');
+  document.getElementById('aBackend').selectedIndex = 0;
   document.getElementById('aModality').value = 'text';
   document.getElementById('aInMod').value = 'text,image';
   document.getElementById('aOutMod').value = 'text';
@@ -487,18 +491,22 @@ document.getElementById('btnResetAlias').addEventListener('click', () => {
   document.getElementById('aEnabled').checked = true;
 });
 document.getElementById('btnResetVoice').addEventListener('click', () => {
-  ['vId','vAlias','vBackend','vUpstream','vModel'].forEach(i => document.getElementById(i).value = '');
+  ['vId','vAlias','vUpstream','vModel'].forEach(i => document.getElementById(i).value = '');
+  document.getElementById('vBackend').selectedIndex = 0;
   document.getElementById('vEnabled').checked = true;
 });
 document.getElementById('btnResetClient').addEventListener('click', () => {
   ['cId','cName','cDesc'].forEach(i => document.getElementById(i).value = '');
+  delete document.getElementById('cDesc').dataset.pristine;
   document.getElementById('cDefaults').value = '{}';
   document.getElementById('cAllowAll').checked = true;
   document.getElementById('cCapture').checked = false;
   document.getElementById('cEnabled').checked = true;
 });
 document.getElementById('btnResetExposure').addEventListener('click', () => {
-  ['eId','eClient','eModel','eBackend','eUpstream','eCtx'].forEach(i => document.getElementById(i).value = '');
+  ['eId','eModel','eUpstream','eCtx'].forEach(i => document.getElementById(i).value = '');
+  document.getElementById('eClient').selectedIndex = 0;
+  document.getElementById('eBackend').selectedIndex = 0;
   document.getElementById('eInMod').value = 'text,image';
   document.getElementById('eOutMod').value = 'text';
   document.getElementById('eSupParams').value = 'temperature,top_p,max_tokens,stop,seed,tools,tool_choice';
@@ -506,31 +514,149 @@ document.getElementById('btnResetExposure').addEventListener('click', () => {
   document.getElementById('eEnabled').checked = true;
 });
 
+// One failed panel must not blank the whole GUI. Each fetch keeps its own data and error slot.
+async function loadPanel(name, promise, fallback) {
+  try {
+    return { name, data: await promise, error: '' };
+  } catch (e) {
+    return { name, data: fallback, error: e.message || String(e) };
+  }
+}
+
+function panelErrors(list) {
+  const bad = list.filter(l => l.error);
+  return bad.length ? 'Failed: ' + bad.map(l => l.name + ' (' + l.error + ')').join('; ') : '';
+}
+
+// One entry per dynamic select: id, option builder, and the escape value that restores typing.
+// The sentinel option makes browsers fire 'change' when the form resets.
+function fkSelects() {
+  const backOpts = () => cache.backends.map(b => ({ v: b.id, t: b.name + ' — ' + b.id }));
+  const clientOpts = () => cache.clients.map(c => ({ v: c.id, t: c.name + ' — ' + c.id }));
+  return [
+    { id: 'owuClient', opts: clientOpts, blank: 'all clients', extra: { v: '', t: 'all clients' } },
+    { id: 'aBackend', opts: backOpts, blank: 'backend id…' },
+    { id: 'vBackend', opts: backOpts, blank: 'TTS backend id…' },
+    { id: 'eClient', opts: clientOpts, blank: 'client id…' },
+    { id: 'eBackend', opts: backOpts, blank: 'no pin', extra: { v: '', t: 'no pin' } },
+    { id: 'expClientFilter', opts: clientOpts, blank: 'all clients', extra: { v: '', t: 'all clients' } },
+    { id: 'kClientId', opts: clientOpts, blank: 'client id…' },
+  ];
+}
+
+function setFkValue(sel, value) {
+  const v = value || '';
+  if (![...sel.options].some(o => o.value === v)) {
+    const opt = document.createElement('option');
+    opt.value = v;
+    opt.textContent = v ? 'custom: ' + v : '(blank)';
+    sel.appendChild(opt);
+  }
+  sel.value = v;
+}
+
+function renderFkSelects() {
+  for (const s of fkSelects()) {
+    const el = document.getElementById(s.id);
+    if (!el || el.tagName !== 'SELECT') continue;
+    const cur = el.value;
+    el.innerHTML = '';
+    if (s.extra) {
+      const o = document.createElement('option');
+      o.value = s.extra.v;
+      o.textContent = s.extra.t;
+      el.appendChild(o);
+    }
+    for (const o of s.opts()) {
+      const opt = document.createElement('option');
+      opt.value = o.v;
+      opt.textContent = o.t;
+      el.appendChild(opt);
+    }
+    const esc = document.createElement('option');
+    esc.value = s.blank;
+    esc.textContent = 'custom id… (' + s.blank + ')';
+    el.appendChild(esc);
+    if (cur) {
+      setFkValue(el, cur);
+    } else if (s.extra) {
+      el.value = '';
+    }
+  }
+}
+
+// A select swapped to its sentinel becomes a free-text input, so an id the GUI has not
+// cached (created elsewhere, just now) stays enterable.
+function installFkEscape() {
+  const sentinel = Symbol('fkEscape');
+  const swap = (ev) => {
+    const el = ev.target;
+    if (el.tagName !== 'SELECT') return;
+    const cfg = fkSelects().find(s => s.id === el.id);
+    if (!cfg || el.value !== cfg.blank) return;
+    const input = document.createElement('input');
+    input.id = el.id;
+    input.placeholder = cfg.blank;
+    input[sentinel] = cfg;
+    if (el.className) input.className = el.className;
+    if (el.style.cssText) input.style.cssText = el.style.cssText;
+    el.replaceWith(input);
+    input.focus();
+  };
+  document.body.addEventListener('change', swap, true);
+  const restore = (ev) => {
+    const input = ev.target;
+    const cfg = input[sentinel];
+    if (!cfg) return;
+    const sel = document.createElement('select');
+    sel.id = cfg.id;
+    if (input.className) sel.className = input.className;
+    if (input.style.cssText) sel.style.cssText = input.style.cssText;
+    input.replaceWith(sel);
+    renderFkSelects();
+    setFkValue(sel, input.value.trim());
+  };
+  document.body.addEventListener('focusout', restore, true);
+}
+
 async function refreshAll() {
   const [st, bk, al, va, cl, ks] = await Promise.all([
-    api('/api/admin/status'), api('/api/admin/backends'), api('/api/admin/aliases'),
-    api('/api/admin/voice-aliases'), api('/api/admin/clients'), api('/api/admin/keys')
+    loadPanel('status', api('/api/admin/status'), {}),
+    loadPanel('backends', api('/api/admin/backends'), {}),
+    loadPanel('aliases', api('/api/admin/aliases'), {}),
+    loadPanel('voice aliases', api('/api/admin/voice-aliases'), {}),
+    loadPanel('clients', api('/api/admin/clients'), {}),
+    loadPanel('keys', api('/api/admin/keys'), {}),
   ]);
-  cache.backends = bk.backends || [];
-  cache.aliases = al.aliases || [];
-  cache.voices = va.voice_aliases || [];
-  cache.clients = cl.clients || [];
-  cache.exposures = cl.exposures || [];
+  cache.backends = bk.data.backends || [];
+  cache.aliases = al.data.aliases || [];
+  cache.voices = va.data.voice_aliases || [];
+  cache.clients = cl.data.clients || [];
+  cache.exposures = cl.data.exposures || [];
+  const loadErr = panelErrors([st, bk, al, va, cl, ks]);
+  renderFkSelects();
 
-  document.getElementById('statusPre').textContent = JSON.stringify(st, null, 2);
-  document.getElementById('owuEnabled').checked = !!st.owu.enabled;
-  document.getElementById('owuCaps').checked = !!st.owu.sync_capabilities;
+  document.getElementById('statusPre').textContent =
+    (st.error ? 'Status fetch failed: ' + st.error + '\n\n' : '') + JSON.stringify(st.data, null, 2);
+  const banner = document.getElementById('loadErr');
+  banner.textContent = loadErr;
+  banner.classList.toggle('hidden', !loadErr);
+  const owu = st.data.owu || {};
+  const sett = st.data.settings || {};
+  if (!st.error) lastSettings = sett;
+  document.getElementById('owuEnabled').checked = !!owu.enabled;
+  document.getElementById('owuCaps').checked = !!owu.sync_capabilities;
   document.getElementById('owuClearKey').checked = false;
-  document.getElementById('owuUrl').value = st.owu.base_url || '';
+  document.getElementById('owuUrl').value = owu.base_url || '';
   document.getElementById('owuKey').value = '';
-  document.getElementById('owuKey').placeholder = st.owu.has_api_key ? 'Stored (leave blank to keep)' : 'OWU API Key (sk-...)';
-  document.getElementById('owuRatio').value = st.owu.compact_ratio || 1.0;
-  document.getElementById('owuClient').value = st.owu.client_id || '';
-  document.getElementById('owuMsg').textContent = st.owu.last_sync_status ? ('Last sync: ' + st.owu.last_sync_status + ' (' + (st.owu.last_sync_at || '') + ')') : '';
-  document.getElementById('setCapture').checked = !!st.settings.global_capture_bodies;
-  document.getElementById('setFlush').value = st.settings.flush_interval_minutes;
-  document.getElementById('setArchive').value = st.settings.archive_after_days;
-  document.getElementById('setPoll').value = st.settings.poll_interval_seconds;
+  document.getElementById('owuKey').placeholder = owu.has_api_key ? 'Stored (leave blank to keep)' : 'OWU API Key (sk-...)';
+  document.getElementById('owuRatio').value = owu.compact_ratio || 1.0;
+  setFkValue(document.getElementById('owuClient'), owu.client_id || '');
+  document.getElementById('owuMsg').textContent = owu.last_sync_status ? ('Last sync: ' + owu.last_sync_status + ' (' + (owu.last_sync_at || '') + ')') : '';
+  document.getElementById('setCapture').checked = !!sett.global_capture_bodies;
+  document.getElementById('setFlush').value = sett.flush_interval_minutes ?? '';
+  document.getElementById('setArchive').value = sett.archive_after_days ?? '';
+  document.getElementById('setPoll').value = sett.poll_interval_seconds ?? '';
 
   document.getElementById('backendsTbody').innerHTML = cache.backends.map(b => `<tr>
     <td><strong>${esc(b.name)}</strong></td><td><span class="pill info">${esc(b.kind)}</span></td>
@@ -541,11 +667,11 @@ async function refreshAll() {
     <td><button class="btn sec sm" data-action="edit-backend" data-id="${esc(b.id)}">Edit</button>
         <button class="btn danger sm" data-action="del-backend" data-id="${esc(b.id)}">Delete</button></td></tr>`).join('');
 
-  document.getElementById('discModelsTbody').innerHTML = (bk.discovered_models || []).map(m => `<tr>
+  document.getElementById('discModelsTbody').innerHTML = (bk.data.discovered_models || []).map(m => `<tr>
     <td class="mono">${esc(m.upstream_id)}</td><td>${esc(m.modality)}</td>
     <td class="mono">${m.context_length ?? '-'}</td><td class="mono">${esc(m.backend_id)}</td></tr>`).join('');
 
-  document.getElementById('discVoicesTbody').innerHTML = (bk.discovered_voices || []).map(v => `<tr>
+  document.getElementById('discVoicesTbody').innerHTML = (bk.data.discovered_voices || []).map(v => `<tr>
     <td class="mono">${esc(v.upstream_voice)}</td><td class="mono">${esc(v.backend_id)}</td>
     <td class="muted">${esc(v.updated_at)}</td></tr>`).join('');
 
@@ -576,7 +702,7 @@ async function refreshAll() {
 
   renderExposures();
 
-  document.getElementById('keysTbody').innerHTML = (ks.keys || []).map(k => `<tr>
+  document.getElementById('keysTbody').innerHTML = (ks.data.keys || []).map(k => `<tr>
     <td>${esc(k.name)}</td><td><span class="pill info">${esc(k.role)}</span></td>
     <td class="mono">${esc(k.key_prefix)}...</td><td class="mono">${esc(k.client_id || '-')}</td>
     <td class="muted">${esc(k.last_used_at || 'never')}</td>
@@ -633,11 +759,19 @@ function renderExposures() {
 document.getElementById('expClientFilter').addEventListener('input', renderExposures);
 
 document.getElementById('btnSaveSettings').addEventListener('click', () => runSafe(async () => {
+  // Every field is required by the server. An emptied box falls back to the stored value, so
+  // an accidental select-all-and-delete cannot send 0.
+  const numOr = (id, fallback) => {
+    const raw = document.getElementById(id).value.trim();
+    const n = raw === '' ? Number(fallback) : Number(raw);
+    if (!Number.isFinite(n)) throw new Error(id + ': enter a number');
+    return n;
+  };
   await api('/api/admin/settings', { method:'POST', body: JSON.stringify({
     global_capture_bodies: document.getElementById('setCapture').checked,
-    flush_interval_minutes: Number(document.getElementById('setFlush').value),
-    archive_after_days: Number(document.getElementById('setArchive').value),
-    poll_interval_seconds: Number(document.getElementById('setPoll').value)
+    flush_interval_minutes: numOr('setFlush', lastSettings.flush_interval_minutes),
+    archive_after_days: numOr('setArchive', lastSettings.archive_after_days),
+    poll_interval_seconds: numOr('setPoll', lastSettings.poll_interval_seconds)
   })});
   await refreshAll();
 }, 'Saved telemetry settings'));
@@ -694,17 +828,22 @@ document.getElementById('btnAddVoice').addEventListener('click', () => runSafe(a
 }, 'Saved voice alias'));
 
 document.getElementById('btnAddClient').addEventListener('click', () => runSafe(async () => {
-  const desc = document.getElementById('cDesc').value.trim();
-  await api('/api/admin/clients', { method:'POST', body: JSON.stringify({
+  const descInput = document.getElementById('cDesc');
+  const desc = descInput.value.trim();
+  const profile = {
     id: document.getElementById('cId').value || '', name: document.getElementById('cName').value,
-    description: desc,
     allow_all_models: document.getElementById('cAllowAll').checked, capture_bodies: document.getElementById('cCapture').checked,
     default_params: JSON.parse(document.getElementById('cDefaults').value || '{}'),
     enabled: document.getElementById('cEnabled').checked, created_at: ''
-  })});
+  };
+  // An untouched empty box sends no key, and the server keeps the stored description.
+  // A deliberately emptied box (edited) sends "" and clears it.
+  if (desc || descInput.dataset.pristine !== '1') profile.description = desc;
+  await api('/api/admin/clients', { method:'POST', body: JSON.stringify(profile) });
   document.getElementById('cId').value = '';
   await refreshAll();
 }, 'Saved client profile'));
+document.getElementById('cDesc').addEventListener('input', (ev) => delete ev.target.dataset.pristine);
 
 document.getElementById('btnAddExposure').addEventListener('click', () => runSafe(async () => {
   await api('/api/admin/exposures', { method:'POST', body: JSON.stringify({
@@ -793,6 +932,7 @@ function stopInspector() {
 document.getElementById('btnInspStop').addEventListener('click', stopInspector);
 document.getElementById('btnInspClear').addEventListener('click', () => { document.getElementById('liveList').innerHTML = ''; });
 
+installFkEscape();
 checkAuth();
 </script>
 </body>
