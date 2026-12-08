@@ -356,6 +356,27 @@ fn build_router(state: Arc<proxy::AppState>) -> Router {
         .with_state(state)
 }
 
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+}
+
 #[cfg(test)]
 mod router_tests {
     use crate::testutil::*;
@@ -409,25 +430,72 @@ mod router_tests {
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
     }
-}
 
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut sig) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            sig.recv().await;
-        }
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
+    #[tokio::test]
+    async fn non_stream_row_stores_backend_uuid_and_no_ttft() {
+        let env = TestEnv::new().await;
+        let body = json!({"model": "alpha", "messages": [{"role": "user", "content": "hi"}]});
+        let (status, _) = status_of(
+            env.state.clone(),
+            post_json("/v1/chat/completions", Some(&env.client_key), body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
 
-    tokio::select! {
-        _ = ctrl_c => {},
-        _ = terminate => {},
+        let rows = env.recorded_requests(10);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].backend_id, env.backend_id);
+        assert_eq!(rows[0].backend_name, "mock-a");
+        assert_eq!(rows[0].ttft_ms, None);
+        assert!(!rows[0].stream);
+    }
+
+    #[tokio::test]
+    async fn rejected_calls_still_write_one_telemetry_row() {
+        let env = TestEnv::new().await;
+
+        let (status, _) = status_of(
+            env.state.clone(),
+            post_json(
+                "/v1/chat/completions",
+                Some(&env.client_key),
+                json!({"messages": []}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, _) = status_of(
+            env.state.clone(),
+            get_req("/v1/videos/generations/bad..id", Some(&env.client_key)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let rows = env.recorded_requests(10);
+        assert_eq!(rows.len(), 2, "both rejects must be recorded");
+        assert!(rows.iter().all(|r| r.status == 400));
+        assert!(rows
+            .iter()
+            .any(|r| r.requested_model == "<missing_model>"));
+        assert!(rows.iter().all(|r| r.backend_id == "unrouted"));
+    }
+
+    #[tokio::test]
+    async fn metrics_render_the_backend_name_and_carry_no_secrets() {
+        let env = TestEnv::new().await;
+        let body = json!({"model": "alpha", "messages": [{"role": "user", "content": "hi"}]});
+        status_of(
+            env.state.clone(),
+            post_json("/v1/chat/completions", Some(&env.client_key), body),
+        )
+        .await;
+
+        let (status, text) = status_of(env.state.clone(), get_req("/metrics", None)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(text.contains("uem_requests_total{client=\"restricted\",backend=\"mock-a\",model=\"alpha\""));
+        assert!(text.contains("uem_request_duration_ms_count{client=\"restricted\",backend=\"mock-a\",model=\"alpha\"}"));
+        assert!(!text.contains("uem_ttft_ms_count{"));
+        assert!(!text.contains(&env.client_key));
     }
 }

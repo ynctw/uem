@@ -336,7 +336,7 @@ impl TestEnv {
 
     async fn from_mock(mock: MockUpstream) -> Self {
         let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("uem-test-{}-{}", std::process::id(), seq));
+        let dir = std::env::temp_dir().join(format!("uem-test-{}-{seq}", std::process::id()));
         for sub in ["data", "scratch", "logs", "archive"] {
             std::fs::create_dir_all(dir.join(sub)).unwrap();
         }
@@ -624,9 +624,4 @@ pub async fn wait_until<F: FnMut() -> bool>(mut cond: F, timeout_ms: u64) -> boo
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-}
-
-/// Drops a response body early, as a client that pressed "stop" would.
-pub async fn abort_body(res: Response) {
-    drop(res.into_body());
 }

@@ -17,6 +17,20 @@ pub const MAX_ARCHIVE_DAYS: u64 = 3_650; // 10 years
 pub const MIN_POLL_SECONDS: u64 = 5;
 pub const MAX_POLL_SECONDS: u64 = 86_400; // 24 hours
 
+/// Upper bound on distinct `model` label values across all Prometheus series. A new model label
+/// above this bound collapses into `<other>`, so caller-supplied strings cannot grow memory
+/// without limit between two scrapes.
+pub const MAX_METRIC_MODEL_LABELS: usize = 512;
+/// Upper bound on the number of live Prometheus series. New keys above this bound collapse into
+/// the `<other>` model label.
+pub const MAX_METRIC_SERIES: usize = 20_000;
+/// A series whose backend is no longer configured is dropped after this idle period.
+pub const METRIC_IDLE_RETENTION: std::time::Duration = std::time::Duration::from_secs(1_800);
+/// Model label used when the label budget is exhausted.
+pub const METRIC_OVERFLOW_LABEL: &str = "<other>";
+/// `backend_id` and `backend_name` value for requests that never reached a backend.
+pub const UNROUTED: &str = "unrouted";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestLogEntry {
     pub id: i64,
@@ -26,6 +40,7 @@ pub struct RequestLogEntry {
     pub endpoint: String,
     pub requested_model: String,
     pub backend_id: String,
+    pub backend_name: String,
     pub upstream_model: String,
     pub voice_in: Option<String>,
     pub voice_out: Option<String>,
@@ -72,15 +87,26 @@ pub struct FlushReport {
     pub flushed_at: String,
 }
 
+/// One Prometheus series, keyed by `(client, backend, model, endpoint, status)`. The families that
+/// export no `endpoint`/`status` labels aggregate these entries at render time.
+#[derive(Debug)]
+struct MetricSeries {
+    requests: u64,
+    dur_sum: u64,
+    dur_n: u64,
+    ttft_sum: u64,
+    ttft_n: u64,
+    prompt: u64,
+    completion: u64,
+    last_seen: std::time::Instant,
+}
+
+type MetricKey = (String, String, String, String, u16);
+
 #[derive(Default)]
 struct MetricsState {
-    requests: HashMap<(String, String, String, String, u16), u64>,
-    prompt_tokens: HashMap<(String, String, String), u64>,
-    completion_tokens: HashMap<(String, String, String), u64>,
-    duration_ms_sum: HashMap<(String, String, String), u64>,
-    duration_count: HashMap<(String, String, String), u64>,
-    ttft_ms_sum: HashMap<(String, String, String), u64>,
-    ttft_count: HashMap<(String, String, String), u64>,
+    series: HashMap<MetricKey, MetricSeries>,
+    model_labels: HashSet<String>,
     backend_up: HashMap<(String, String), i64>,
     model_context: HashMap<(String, String), i64>,
 }
@@ -135,6 +161,7 @@ impl TelemetryStore {
                 endpoint TEXT NOT NULL,
                 requested_model TEXT NOT NULL,
                 backend_id TEXT NOT NULL,
+                backend_name TEXT NOT NULL DEFAULT '',
                 upstream_model TEXT NOT NULL,
                 voice_in TEXT,
                 voice_out TEXT,
@@ -246,40 +273,55 @@ impl TelemetryStore {
     }
 
     pub fn record_request(&self, entry: &RequestLogEntry, body: Option<BodyCapture>) {
-        let metric_model = if entry.endpoint == "/v1/videos/generations/{id}" {
+        let mut metric_model = if entry.endpoint == "/v1/videos/generations/{id}" {
             "<video_status>".to_string()
-        } else if entry.backend_id == "unrouted" {
+        } else if entry.backend_name == UNROUTED {
             "<unrouted>".to_string()
         } else {
             entry.requested_model.clone()
         };
         if let Ok(mut m) = self.metrics.lock() {
-            *m.requests
-                .entry((
-                    entry.client_name.clone(),
-                    entry.backend_id.clone(),
-                    metric_model.clone(),
-                    entry.endpoint.clone(),
-                    entry.status,
-                ))
-                .or_insert(0) += 1;
-            let k = (
+            let mut key = (
                 entry.client_name.clone(),
-                entry.backend_id.clone(),
-                metric_model,
+                entry.backend_name.clone(),
+                metric_model.clone(),
+                entry.endpoint.clone(),
+                entry.status,
             );
-            *m.duration_ms_sum.entry(k.clone()).or_insert(0) += entry.total_ms;
-            *m.duration_count.entry(k.clone()).or_insert(0) += 1;
+            if !m.series.contains_key(&key) {
+                let label_is_new = !m.model_labels.contains(&metric_model);
+                if (label_is_new && m.model_labels.len() >= MAX_METRIC_MODEL_LABELS)
+                    || m.series.len() >= MAX_METRIC_SERIES
+                {
+                    metric_model = METRIC_OVERFLOW_LABEL.to_string();
+                    key.2 = metric_model.clone();
+                }
+                m.model_labels.insert(metric_model);
+            }
+            let s = m.series.entry(key).or_insert_with(|| MetricSeries {
+                requests: 0,
+                dur_sum: 0,
+                dur_n: 0,
+                ttft_sum: 0,
+                ttft_n: 0,
+                prompt: 0,
+                completion: 0,
+                last_seen: std::time::Instant::now(),
+            });
+            s.requests += 1;
+            s.dur_sum += entry.total_ms;
+            s.dur_n += 1;
             if let Some(ttft) = entry.ttft_ms {
-                *m.ttft_ms_sum.entry(k.clone()).or_insert(0) += ttft;
-                *m.ttft_count.entry(k.clone()).or_insert(0) += 1;
+                s.ttft_sum += ttft;
+                s.ttft_n += 1;
             }
             if let Some(pt) = entry.prompt_tokens {
-                *m.prompt_tokens.entry(k.clone()).or_insert(0) += pt;
+                s.prompt += pt;
             }
             if let Some(ct) = entry.completion_tokens {
-                *m.completion_tokens.entry(k).or_insert(0) += ct;
+                s.completion += ct;
             }
+            s.last_seen = std::time::Instant::now();
         }
 
         if let Some(ref b) = body {
@@ -327,15 +369,20 @@ impl TelemetryStore {
         }
     }
 
-    /// Removes stale Prometheus gauges for deleted backends or unloaded models.
+    /// Removes stale Prometheus state: gauges for deleted backends or unloaded models, plus request
+    /// series whose backend is gone and that saw no traffic inside `METRIC_IDLE_RETENTION`.
     pub fn prune_metrics(
         &self,
         live_backends: &HashSet<(String, String)>,
         live_models: &HashSet<(String, String)>,
+        live_backend_names: &HashSet<String>,
     ) {
         if let Ok(mut m) = self.metrics.lock() {
             m.backend_up.retain(|k, _| live_backends.contains(k));
             m.model_context.retain(|k, _| live_models.contains(k));
+            m.series.retain(|k, s| {
+                live_backend_names.contains(&k.1) || s.last_seen.elapsed() < METRIC_IDLE_RETENTION
+            });
         }
     }
 
@@ -353,10 +400,10 @@ impl TelemetryStore {
             return vec![];
         };
         let sql = if client.is_some() {
-            "SELECT id, ts, request_id, client_name, endpoint, requested_model, backend_id, upstream_model, voice_in, voice_out, stream, status, ttft_ms, total_ms, prompt_tokens, completion_tokens, error, has_body
+            "SELECT id, ts, request_id, client_name, endpoint, requested_model, backend_id, backend_name, upstream_model, voice_in, voice_out, stream, status, ttft_ms, total_ms, prompt_tokens, completion_tokens, error, has_body
              FROM request_logs WHERE client_name = ?1 ORDER BY id DESC LIMIT ?2"
         } else {
-            "SELECT id, ts, request_id, client_name, endpoint, requested_model, backend_id, upstream_model, voice_in, voice_out, stream, status, ttft_ms, total_ms, prompt_tokens, completion_tokens, error, has_body
+            "SELECT id, ts, request_id, client_name, endpoint, requested_model, backend_id, backend_name, upstream_model, voice_in, voice_out, stream, status, ttft_ms, total_ms, prompt_tokens, completion_tokens, error, has_body
              FROM request_logs ORDER BY id DESC LIMIT ?1"
         };
         let Ok(mut stmt) = conn.prepare(sql) else {
@@ -382,6 +429,7 @@ impl TelemetryStore {
                 completion_tokens: r.get::<_, Option<i64>>(15)?.map(|v| v as u64),
                 error: r.get(16)?,
                 has_body: r.get::<_, i64>(17)? != 0,
+                backend_name: r.get(18)?,
             })
         };
         if let Some(c) = client {
@@ -466,7 +514,7 @@ impl TelemetryStore {
                 .map_err(|_| "scratch db lock poisoned".to_string())?;
             let mut rstmt = conn
                 .prepare(
-                    "SELECT id, ts, request_id, client_name, endpoint, requested_model, backend_id, upstream_model, voice_in, voice_out, stream, status, ttft_ms, total_ms, prompt_tokens, completion_tokens, error, has_body
+                    "SELECT id, ts, request_id, client_name, endpoint, requested_model, backend_id, backend_name, upstream_model, voice_in, voice_out, stream, status, ttft_ms, total_ms, prompt_tokens, completion_tokens, error, has_body
                      FROM request_logs WHERE flushed = 0 ORDER BY id ASC",
                 )
                 .map_err(|e| e.to_string())?;
@@ -491,6 +539,7 @@ impl TelemetryStore {
                         completion_tokens: r.get::<_, Option<i64>>(15)?.map(|v| v as u64),
                         error: r.get(16)?,
                         has_body: r.get::<_, i64>(17)? != 0,
+                        backend_name: r.get(18)?,
                     })
                 })
                 .map_err(|e| e.to_string())?
@@ -646,24 +695,41 @@ impl TelemetryStore {
         };
         let mut out = String::with_capacity(4096);
 
-        out.push_str("# HELP uem_requests_total Total inference requests handled by UEM\n");
-        out.push_str("# TYPE uem_requests_total counter\n");
-        for ((client, backend, model, endpoint, status), val) in &m.requests {
+        let mut prompt_tot: HashMap<(&str, &str, &str), u64> = HashMap::new();
+        let mut completion_tot: HashMap<(&str, &str, &str), u64> = HashMap::new();
+        let mut dur_sum_tot: HashMap<(&str, &str, &str), u64> = HashMap::new();
+        let mut dur_n_tot: HashMap<(&str, &str, &str), u64> = HashMap::new();
+        let mut ttft_sum_tot: HashMap<(&str, &str, &str), u64> = HashMap::new();
+        let mut ttft_n_tot: HashMap<(&str, &str, &str), u64> = HashMap::new();
+        for ((client, backend, model, endpoint, status), s) in &m.series {
             out.push_str(&format!(
                 "uem_requests_total{{client=\"{}\",backend=\"{}\",model=\"{}\",endpoint=\"{}\",status=\"{}\"}} {}\n",
-                esc(client), esc(backend), esc(model), esc(endpoint), status, val
+                esc(client), esc(backend), esc(model), esc(endpoint), status, s.requests
             ));
+            let k = (client.as_str(), backend.as_str(), model.as_str());
+            *prompt_tot.entry(k).or_insert(0) += s.prompt;
+            *completion_tot.entry(k).or_insert(0) += s.completion;
+            *dur_sum_tot.entry(k).or_insert(0) += s.dur_sum;
+            *dur_n_tot.entry(k).or_insert(0) += s.dur_n;
+            *ttft_sum_tot.entry(k).or_insert(0) += s.ttft_sum;
+            *ttft_n_tot.entry(k).or_insert(0) += s.ttft_n;
         }
 
         out.push_str("# HELP uem_tokens_total Total tokens processed\n");
         out.push_str("# TYPE uem_tokens_total counter\n");
-        for ((client, backend, model), val) in &m.prompt_tokens {
+        for ((client, backend, model), val) in &prompt_tot {
+            if *val == 0 {
+                continue;
+            }
             out.push_str(&format!(
                 "uem_tokens_total{{client=\"{}\",backend=\"{}\",model=\"{}\",type=\"prompt\"}} {}\n",
                 esc(client), esc(backend), esc(model), val
             ));
         }
-        for ((client, backend, model), val) in &m.completion_tokens {
+        for ((client, backend, model), val) in &completion_tot {
+            if *val == 0 {
+                continue;
+            }
             out.push_str(&format!(
                 "uem_tokens_total{{client=\"{}\",backend=\"{}\",model=\"{}\",type=\"completion\"}} {}\n",
                 esc(client), esc(backend), esc(model), val
@@ -672,7 +738,7 @@ impl TelemetryStore {
 
         out.push_str("# HELP uem_request_duration_ms_sum Sum of request durations in ms\n");
         out.push_str("# TYPE uem_request_duration_ms_sum counter\n");
-        for ((client, backend, model), val) in &m.duration_ms_sum {
+        for ((client, backend, model), val) in &dur_sum_tot {
             out.push_str(&format!(
                 "uem_request_duration_ms_sum{{client=\"{}\",backend=\"{}\",model=\"{}\"}} {}\n",
                 esc(client), esc(backend), esc(model), val
@@ -680,24 +746,30 @@ impl TelemetryStore {
         }
         out.push_str("# HELP uem_request_duration_ms_count Count of timed requests\n");
         out.push_str("# TYPE uem_request_duration_ms_count counter\n");
-        for ((client, backend, model), val) in &m.duration_count {
+        for ((client, backend, model), val) in &dur_n_tot {
             out.push_str(&format!(
                 "uem_request_duration_ms_count{{client=\"{}\",backend=\"{}\",model=\"{}\"}} {}\n",
                 esc(client), esc(backend), esc(model), val
             ));
         }
 
-        out.push_str("# HELP uem_ttft_ms_sum Sum of TTFT in ms\n");
+        out.push_str("# HELP uem_ttft_ms_sum Sum of TTFT in ms (streaming responses only)\n");
         out.push_str("# TYPE uem_ttft_ms_sum counter\n");
-        for ((client, backend, model), val) in &m.ttft_ms_sum {
+        for ((client, backend, model), val) in &ttft_sum_tot {
+            if *val == 0 {
+                continue;
+            }
             out.push_str(&format!(
                 "uem_ttft_ms_sum{{client=\"{}\",backend=\"{}\",model=\"{}\"}} {}\n",
                 esc(client), esc(backend), esc(model), val
             ));
         }
-        out.push_str("# HELP uem_ttft_ms_count Count of TTFT observations\n");
+        out.push_str("# HELP uem_ttft_ms_count Count of TTFT observations (streaming only)\n");
         out.push_str("# TYPE uem_ttft_ms_count counter\n");
-        for ((client, backend, model), val) in &m.ttft_count {
+        for ((client, backend, model), val) in &ttft_n_tot {
+            if *val == 0 {
+                continue;
+            }
             out.push_str(&format!(
                 "uem_ttft_ms_count{{client=\"{}\",backend=\"{}\",model=\"{}\"}} {}\n",
                 esc(client), esc(backend), esc(model), val
@@ -762,8 +834,8 @@ fn write_request_row(
     };
     let _ = tx.execute(
         "INSERT OR REPLACE INTO request_logs
-         (ts, request_id, client_name, endpoint, requested_model, backend_id, upstream_model, voice_in, voice_out, stream, status, ttft_ms, total_ms, prompt_tokens, completion_tokens, error, has_body, flushed)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 0)",
+         (ts, request_id, client_name, endpoint, requested_model, backend_id, backend_name, upstream_model, voice_in, voice_out, stream, status, ttft_ms, total_ms, prompt_tokens, completion_tokens, error, has_body, flushed)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 0)",
         params![
             entry.ts,
             entry.request_id,
@@ -771,6 +843,7 @@ fn write_request_row(
             entry.endpoint,
             entry.requested_model,
             entry.backend_id,
+            entry.backend_name,
             entry.upstream_model,
             entry.voice_in,
             entry.voice_out,
@@ -894,7 +967,8 @@ mod tests {
             client_name: "owu".into(),
             endpoint: "/v1/chat/completions".into(),
             requested_model: "flash-next".into(),
-            backend_id: "basalt-5090".into(),
+            backend_id: "11111111-1111-1111-1111-111111111111".into(),
+            backend_name: "basalt-5090".into(),
             upstream_model: "Qwen3.8-Flash-Next-Q6_K".into(),
             voice_in: None,
             voice_out: None,
@@ -924,6 +998,98 @@ mod tests {
         assert!(prom.contains("uem_model_context_tokens"));
         assert!(prom.contains("262144"));
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn entry_for(model: &str, status: u16, ttft: Option<u64>) -> RequestLogEntry {
+        RequestLogEntry {
+            id: 0,
+            ts: "2026-12-09T00:00:00Z".into(),
+            request_id: uuid::Uuid::new_v4().to_string(),
+            client_name: "owu".into(),
+            endpoint: "/v1/chat/completions".into(),
+            requested_model: model.into(),
+            backend_id: "11111111-1111-1111-1111-111111111111".into(),
+            backend_name: "basalt-5090".into(),
+            upstream_model: model.into(),
+            voice_in: None,
+            voice_out: None,
+            stream: ttft.is_some(),
+            status,
+            ttft_ms: ttft,
+            total_ms: 10,
+            prompt_tokens: None,
+            completion_tokens: None,
+            error: if status >= 400 {
+                Some(format!("HTTP {status}"))
+            } else {
+                None
+            },
+            has_body: false,
+        }
+    }
+
+    fn temp_store(tag: &str) -> (TelemetryStore, std::path::PathBuf) {
+        let base = std::env::temp_dir().join(format!("uem-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(base.join("scratch")).unwrap();
+        let store = TelemetryStore::open(
+            &base.join("scratch"),
+            &base.join("logs"),
+            &base.join("archive"),
+            10,
+        )
+        .unwrap();
+        (store, base)
+    }
+
+    /// Caller-supplied model strings must not grow the Prometheus label space without limit.
+    #[test]
+    fn metric_model_labels_are_capped_and_overflow_collapses() {
+        let (store, base) = temp_store("cardinality");
+        for i in 0..(MAX_METRIC_MODEL_LABELS + 400) {
+            store.record_request(&entry_for(&format!("model-{i}"), 200, Some(5)), None);
+        }
+        let prom = store.render_prometheus();
+        let lines = prom
+            .lines()
+            .filter(|l| l.starts_with("uem_requests_total{"))
+            .count();
+        assert!(
+            lines <= MAX_METRIC_MODEL_LABELS + 8,
+            "rendered {lines} request series"
+        );
+        assert!(prom.contains("model=\"<other>\""), "overflow label missing");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A non-streaming row carries no TTFT, so the TTFT families stay empty.
+    #[test]
+    fn rows_without_ttft_emit_no_ttft_series() {
+        let (store, base) = temp_store("ttft");
+        store.record_request(&entry_for("alpha", 200, None), None);
+        let prom = store.render_prometheus();
+        assert!(prom.contains("uem_request_duration_ms_count{"));
+        assert!(!prom.contains("uem_ttft_ms_count{"), "{prom}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Pruning keeps series of configured backends and fresh series of removed ones.
+    #[test]
+    fn prune_keeps_fresh_series_and_configured_backends() {
+        let (store, base) = temp_store("prune");
+        store.record_request(&entry_for("alpha", 200, Some(5)), None);
+        let empty = HashSet::new();
+        store.prune_metrics(
+            &empty,
+            &empty,
+            &HashSet::from(["basalt-5090".to_string()]),
+        );
+        assert!(store.render_prometheus().contains("uem_requests_total{"));
+        store.prune_metrics(&empty, &empty, &HashSet::new());
+        assert!(
+            store.render_prometheus().contains("uem_requests_total{"),
+            "a fresh series must survive one idle prune cycle"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

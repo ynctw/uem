@@ -321,7 +321,9 @@ pub async fn poll_all_backends(client: &Client, db: &ConfigDb, telemetry: &Telem
                 .map(|bname| ((*bname).to_string(), m.upstream_id.clone()))
         })
         .collect();
-    telemetry.prune_metrics(&live_backends, &live_models);
+    let live_backend_names: HashSet<String> =
+        snap.backends.iter().map(|b| b.name.clone()).collect();
+    telemetry.prune_metrics(&live_backends, &live_models, &live_backend_names);
 
     any_changed
 }
