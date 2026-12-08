@@ -1,4 +1,7 @@
 use crate::auth::{generate_api_key, generate_secret_hex, hash_password, sha256_hex};
+use crate::defaults::{
+    default_input_modalities, default_output_modalities, default_supported_parameters,
+};
 use arc_swap::ArcSwap;
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -19,26 +22,6 @@ fn default_text_modality() -> String {
 
 fn default_json_object() -> Value {
     json!({})
-}
-
-fn default_input_modalities() -> Vec<String> {
-    vec!["text".to_string(), "image".to_string()]
-}
-
-fn default_output_modalities() -> Vec<String> {
-    vec!["text".to_string()]
-}
-
-fn default_supported_parameters() -> Vec<String> {
-    vec![
-        "temperature".to_string(),
-        "top_p".to_string(),
-        "max_tokens".to_string(),
-        "stop".to_string(),
-        "seed".to_string(),
-        "tools".to_string(),
-        "tool_choice".to_string(),
-    ]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

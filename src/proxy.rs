@@ -731,15 +731,7 @@ pub async fn handle_list_models(
             seen.insert(a.alias_name.clone());
         }
 
-        let default_params_list = vec![
-            "temperature".to_string(),
-            "top_p".to_string(),
-            "max_tokens".to_string(),
-            "stop".to_string(),
-            "seed".to_string(),
-            "tools".to_string(),
-            "tool_choice".to_string(),
-        ];
+        let default_params_list = crate::defaults::default_supported_parameters();
 
         let mut listed_upstreams: HashSet<&str> = HashSet::new();
         for d in &snap.discovered_models {
@@ -751,14 +743,7 @@ pub async fn handle_list_models(
             let Some((backend, dm)) = find_discovered_for_upstream(&snap, &d.upstream_id) else {
                 continue;
             };
-            let (in_m, out_m) = match dm.modality.as_str() {
-                "embedding" => (vec!["text".into()], vec!["text".into()]),
-                "image" => (vec!["text".into(), "image".into()], vec!["image".into()]),
-                "video" => (vec!["text".into(), "image".into()], vec!["video".into()]),
-                "tts" => (vec!["text".into()], vec!["audio".into()]),
-                "asr" => (vec!["audio".into()], vec!["text".into()]),
-                _ => (vec!["text".into(), "image".into()], vec!["text".into()]),
-            };
+            let (in_m, out_m) = crate::defaults::modalities_for_modality(dm.modality.as_str());
             data.push(build_enriched_model_json(
                 &dm.upstream_id,
                 &backend.name,
@@ -1562,7 +1547,11 @@ pub async fn proxy_multipart_endpoint(
         } else {
             HashMap::new()
         },
-        payload_preview: Some(json!({ "model": requested_model, "multipart_fields": fields.len() })),
+        payload_preview: if needs_preview {
+            Some(json!({ "model": requested_model, "multipart_fields": fields.len() }))
+        } else {
+            None
+        },
     };
 
     let decision = match state.router.resolve(&rctx).await {
@@ -1658,6 +1647,7 @@ pub async fn proxy_multipart_endpoint(
 
     let mut form = reqwest::multipart::Form::new();
     let mut summary_parts = Vec::new();
+    let mut raw_parts = Vec::new();
     let mut present_keys: HashSet<String> = HashSet::new();
 
     for (name, file_name, ct, data) in fields {
@@ -1669,11 +1659,13 @@ pub async fn proxy_multipart_endpoint(
                 .unwrap_or(false);
 
         if name == "model" {
+            raw_parts.push(format!("model={requested_model}"));
             present_keys.insert(name);
             form = form.text("model", decision.upstream_model.clone());
             summary_parts.push(format!("model={}->{}", requested_model, decision.upstream_model));
         } else if !is_binary_part && forced_overrides.contains_key(&name) {
             // Skip client-supplied field; forced override will be appended below
+            raw_parts.push(format!("{name}={}", String::from_utf8_lossy(&data)));
             continue;
         } else if is_binary_part {
             present_keys.insert(name.clone());
@@ -1688,10 +1680,12 @@ pub async fn proxy_multipart_endpoint(
             }
             form = form.part(name.clone(), part);
             summary_parts.push(format!("{name}=<file:{fname} {len}B>"));
+            raw_parts.push(format!("{name}=<file:{fname} {len}B>"));
         } else {
             present_keys.insert(name.clone());
             let txt = String::from_utf8_lossy(&data).to_string();
             summary_parts.push(format!("{name}={txt}"));
+            raw_parts.push(format!("{name}={txt}"));
             form = form.text(name, txt);
         }
     }
@@ -1775,6 +1769,12 @@ pub async fn proxy_multipart_endpoint(
     let needs_post_body = state.interceptor.needs_body();
     let req_sum = if capture_enabled {
         truncate_str(&summary_parts.join(", "), MAX_CAPTURE_BYTES)
+    } else {
+        String::new()
+    };
+    // The Inspector shows the incoming form separately from the rewritten one.
+    let raw_sum = if capture_enabled {
+        truncate_str(&raw_parts.join(", "), MAX_CAPTURE_BYTES)
     } else {
         String::new()
     };
@@ -1894,7 +1894,7 @@ pub async fn proxy_multipart_endpoint(
                 endpoint: endpoint_owned.clone(),
                 requested_model: requested_model.clone(),
                 upstream_model: decision.upstream_model.clone(),
-                raw_request: req_sum.clone(),
+                raw_request: raw_sum,
                 rewritten_request: req_sum,
                 raw_response: resp_preview,
                 status: logged_status,

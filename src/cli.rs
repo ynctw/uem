@@ -143,8 +143,10 @@ fn new_backend_body(name: &str) -> Value {
 fn new_alias_body(alias: &str) -> Value {
     json!({
         "id": "", "alias_name": alias, "backend_id": "", "upstream_model": "", "modality": "text",
-        "default_params": {}, "input_modalities": ["text", "image"], "output_modalities": ["text"],
-        "supported_parameters": ["temperature", "top_p", "max_tokens", "stop", "seed", "tools", "tool_choice"],
+        "default_params": {},
+        "input_modalities": crate::defaults::default_input_modalities(),
+        "output_modalities": crate::defaults::default_output_modalities(),
+        "supported_parameters": crate::defaults::default_supported_parameters(),
         "context_override": null, "enabled": true
     })
 }
@@ -169,9 +171,10 @@ fn new_client_body(name: &str) -> Value {
 fn new_exposure_body(client_id: &str, model_name: &str) -> Value {
     json!({
         "id": "", "client_id": client_id, "model_name": model_name, "backend_id": null,
-        "upstream_model": null, "input_modalities": ["text", "image"],
-        "output_modalities": ["text"],
-        "supported_parameters": ["temperature", "top_p", "max_tokens", "stop", "seed", "tools", "tool_choice"],
+        "upstream_model": null,
+        "input_modalities": crate::defaults::default_input_modalities(),
+        "output_modalities": crate::defaults::default_output_modalities(),
+        "supported_parameters": crate::defaults::default_supported_parameters(),
         "context_override": null, "param_overrides": {}, "enabled": true
     })
 }

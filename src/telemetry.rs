@@ -267,35 +267,45 @@ impl TelemetryStore {
         let writer_body_bytes = body_bytes.clone();
         let writer_failed_writes = failed_writes.clone();
 
+        let (live_tx, _) = broadcast::channel(256);
+        // The writer publishes to the Inspector only after the row commits, so the Inspector
+        // never shows a capture that scratch SQLite did not store.
+        let writer_live_tx = live_tx.clone();
+
         std::thread::Builder::new()
             .name("uem-telemetry-writer".into())
             .spawn(move || {
                 while let Ok(cmd) = writer_rx.recv() {
                     match cmd {
                         WriterCmd::RecordRequest(entry, body) => {
-                            match writer_conn.lock() {
-                                Ok(conn) => {
-                                    if let Err(e) = write_request_row(
-                                        &conn,
-                                        &entry,
-                                        body.as_deref(),
-                                        max_bodies,
-                                        max_body_bytes,
-                                        &writer_body_bytes,
-                                    ) {
-                                        note_write_failure(
-                                            &writer_failed_writes,
-                                            "telemetry: request row write",
-                                            &e,
-                                        );
-                                    }
-                                }
+                            let written = match writer_conn.lock() {
+                                Ok(conn) => write_request_row(
+                                    &conn,
+                                    &entry,
+                                    body.as_deref(),
+                                    max_bodies,
+                                    max_body_bytes,
+                                    &writer_body_bytes,
+                                )
+                                .map_err(|e| {
+                                    note_write_failure(
+                                        &writer_failed_writes,
+                                        "telemetry: request row write",
+                                        &e,
+                                    );
+                                }),
                                 Err(_) => {
                                     note_write_failure(
                                         &writer_failed_writes,
                                         "telemetry: scratch mutex poisoned",
                                         "lock poisoned",
                                     );
+                                    Err(())
+                                }
+                            };
+                            if written.is_ok() {
+                                if let Some(b) = body {
+                                    let _ = writer_live_tx.send(*b);
                                 }
                             }
                         }
@@ -332,8 +342,6 @@ impl TelemetryStore {
                 }
             })
             .map_err(|e| format!("spawn telemetry writer thread: {e}"))?;
-
-        let (live_tx, _) = broadcast::channel(256);
 
         Ok(Self {
             scratch_conn,
@@ -416,10 +424,7 @@ impl TelemetryStore {
             s.last_seen = std::time::Instant::now();
         }
 
-        if let Some(ref b) = body {
-            let _ = self.live_tx.send(b.clone());
-        }
-
+        // The Inspector learns about this capture from the writer thread, after the row commits.
         if self
             .writer_tx
             .try_send(WriterCmd::RecordRequest(Box::new(entry.clone()), body.map(Box::new)))
