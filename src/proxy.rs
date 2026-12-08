@@ -477,9 +477,7 @@ fn record_client_error(
 }
 
 /// Takes one streaming permit. Returns `None` when the stream budget is full.
-fn take_stream_slot(
-    state: &AppState,
-) -> Option<tokio::sync::OwnedSemaphorePermit<Arc<Semaphore>>> {
+fn take_stream_slot(state: &AppState) -> Option<tokio::sync::OwnedSemaphorePermit> {
     state.stream_slots.clone().try_acquire_owned().ok()
 }
 

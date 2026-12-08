@@ -13,7 +13,7 @@ use crate::telemetry::{
     MIN_POLL_SECONDS,
 };
 use axum::{
-    extract::{ConnectInfo, Path, Query, State},
+    extract::{ConnectInfo, Extension, Path, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
@@ -119,8 +119,9 @@ impl LoginRateLimit {
 
 /// Best-known source address for a request. A deployment behind a reverse proxy
 /// sets `X-Forwarded-For`. The gateway trusts the first entry. Without a proxy,
-/// the socket address is used.
-fn client_addr(conn: Option<&ConnectInfo<SocketAddr>>, headers: &HeaderMap) -> String {
+/// the socket address is used. `peer` is `None` when the server was not started
+/// with connect info.
+fn client_addr(peer: Option<SocketAddr>, headers: &HeaderMap) -> String {
     if let Some(first) = headers
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok())
@@ -131,8 +132,8 @@ fn client_addr(conn: Option<&ConnectInfo<SocketAddr>>, headers: &HeaderMap) -> S
             return first.to_string();
         }
     }
-    if let Some(c) = conn {
-        return c.0.ip().to_string();
+    if let Some(addr) = peer {
+        return addr.ip().to_string();
     }
     headers
         .get("x-real-ip")
@@ -161,16 +162,13 @@ pub struct LoginReq {
 pub async fn handle_login(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    conn: Option<ConnectInfo<SocketAddr>>,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(req): Json<LoginReq>,
 ) -> Response {
     // Guard against password guessing. One 60-second window per address and
     // username pair.
-    let key = format!(
-        "{}|{}",
-        client_addr(conn.as_ref(), &headers),
-        req.username
-    );
+    let peer = conn.map(|Extension(ConnectInfo(addr))| addr);
+    let key = format!("{}|{}", client_addr(peer, &headers), req.username);
     if let Some(wait) = state.login_limit.check(&key) {
         tracing::info!(target: "uem::auth", "login rejected by rate limit for {key}");
         return rate_limited(wait);
