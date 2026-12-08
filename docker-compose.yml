@@ -16,6 +16,9 @@ services:
       UEM_FLUSH_INTERVAL_MINUTES: "720"   # 12 hours
       UEM_ARCHIVE_AFTER_DAYS: "30"
       UEM_SCRATCH_MAX_BODIES: "2000"
+      # Byte budget for captured bodies inside /scratch. Keep the tmpfs below at least 2x this
+      # value so SQLite WAL files and the page cache still fit.
+      UEM_SCRATCH_MAX_BODY_MB: "256"
       UEM_POLL_INTERVAL_SECONDS: "30"
       UEM_ADMIN_USER: "admin"
       # UEM_ADMIN_PASSWORD: "change-me-strong-password"
@@ -26,7 +29,7 @@ services:
       # Optional Prometheus scrape token:
       # UEM_METRICS_TOKEN: "prometheus-secret"
     tmpfs:
-      - /scratch:size=512M,mode=1777
+      - /scratch:size=1G,mode=1777
     volumes:
       # Named volumes inherit UID 10001 (uem) ownership from the image automatically.
       # If you prefer host bind mounts (./data:/data, ./logs:/logs, ./archive:/archive),

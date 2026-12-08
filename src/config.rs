@@ -11,6 +11,9 @@ pub struct RuntimeConfig {
     pub flush_interval_minutes: u64,
     pub archive_after_days: u64,
     pub scratch_max_bodies: usize,
+    /// Byte budget for captured bodies held in `/scratch`. Keeps a full tmpfs from silently
+    /// rejecting writes.
+    pub scratch_max_body_bytes: usize,
     pub poll_interval_seconds: u64,
     pub tls_cert_file: Option<PathBuf>,
     pub tls_key_file: Option<PathBuf>,
@@ -51,6 +54,9 @@ impl RuntimeConfig {
             flush_interval_minutes: env_u64("UEM_FLUSH_INTERVAL_MINUTES", 720),
             archive_after_days: env_u64("UEM_ARCHIVE_AFTER_DAYS", 30),
             scratch_max_bodies: env_u64("UEM_SCRATCH_MAX_BODIES", 2000) as usize,
+            scratch_max_body_bytes: (env_u64("UEM_SCRATCH_MAX_BODY_MB", 256).clamp(1, 4096)
+                * 1024
+                * 1024) as usize,
             poll_interval_seconds: env_u64("UEM_POLL_INTERVAL_SECONDS", 30),
             tls_cert_file: env_str("UEM_TLS_CERT_FILE").map(PathBuf::from),
             tls_key_file: env_str("UEM_TLS_KEY_FILE").map(PathBuf::from),
@@ -74,6 +80,7 @@ impl RuntimeConfig {
             flush_interval_minutes: 720,
             archive_after_days: 30,
             scratch_max_bodies: 50,
+            scratch_max_body_bytes: 2 * 1024 * 1024,
             poll_interval_seconds: 30,
             tls_cert_file: None,
             tls_key_file: None,
