@@ -4,6 +4,188 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::path::Path;
 
+/// Where a `ctl add-*` command finds the row it updates.
+struct RowLookup {
+    /// Collection endpoint to read first.
+    path: &'static str,
+    /// Key of the array inside that response.
+    list_key: &'static str,
+    /// Row field with the row id.
+    id_field: &'static str,
+    /// Row field with the unique name.
+    name_field: &'static str,
+    /// Extra row field that must match, for a composite key.
+    extra_field: Option<&'static str>,
+}
+
+const BACKENDS: RowLookup = RowLookup {
+    path: "/api/admin/backends",
+    list_key: "backends",
+    id_field: "id",
+    name_field: "name",
+    extra_field: None,
+};
+const ALIASES: RowLookup = RowLookup {
+    path: "/api/admin/aliases",
+    list_key: "aliases",
+    id_field: "id",
+    name_field: "alias_name",
+    extra_field: None,
+};
+const VOICE_ALIASES: RowLookup = RowLookup {
+    path: "/api/admin/voice-aliases",
+    list_key: "voice_aliases",
+    id_field: "id",
+    name_field: "alias_name",
+    extra_field: None,
+};
+const CLIENTS: RowLookup = RowLookup {
+    path: "/api/admin/clients",
+    list_key: "clients",
+    id_field: "id",
+    name_field: "name",
+    extra_field: None,
+};
+const EXPOSURES: RowLookup = RowLookup {
+    path: "/api/admin/exposures",
+    list_key: "exposures",
+    id_field: "id",
+    name_field: "model_name",
+    extra_field: Some("client_id"),
+};
+const KEYS: RowLookup = RowLookup {
+    path: "/api/admin/keys",
+    list_key: "keys",
+    id_field: "id",
+    name_field: "name",
+    extra_field: Some("role"),
+};
+
+/// Reads a collection and returns the stored row: the `--id` match first, then the name match.
+/// `extra_value` must match `RowLookup::extra_field` when that field is set.
+async fn find_stored_row(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    lk: &RowLookup,
+    id: &str,
+    name: &str,
+    extra_value: Option<&str>,
+) -> Result<Option<Value>, String> {
+    let resp = client
+        .get(format!("{base}{}", lk.path))
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|e| format!("lookup of the stored row failed: {e}"))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!("GET {} failed with HTTP {status}: {text}", lk.path));
+    }
+    let val: Value =
+        serde_json::from_str(&text).map_err(|e| format!("invalid {} JSON: {e}", lk.path))?;
+    let Some(rows) = val[lk.list_key].as_array() else {
+        return Ok(None);
+    };
+    if !id.is_empty() {
+        if let Some(row) = rows.iter().find(|r| r[lk.id_field].as_str() == Some(id)) {
+            return Ok(Some(row.clone()));
+        }
+    }
+    for row in rows {
+        if row[lk.name_field].as_str() != Some(name) {
+            continue;
+        }
+        match (lk.extra_field, extra_value) {
+            (Some(field), Some(want)) => {
+                if row[field].as_str() == Some(want) {
+                    return Ok(Some(row.clone()));
+                }
+            }
+            (None, _) => return Ok(Some(row.clone())),
+            (Some(_), None) => {}
+        }
+    }
+    Ok(None)
+}
+
+/// Writes only the flags the operator passed. Every other field keeps its stored value.
+fn apply_flags(row: &mut Value, flags: &[(&str, Option<Value>)]) {
+    for (field, value) in flags {
+        if let Some(v) = value {
+            row[*field] = v.clone();
+        }
+    }
+}
+
+/// Rejects a create that lacks a field the server cannot guess.
+fn require_on_create(
+    stored: Option<&Value>,
+    field: &str,
+    value: Option<&str>,
+) -> Result<(), String> {
+    if stored.is_none() && value.unwrap_or("").trim().is_empty() {
+        return Err(format!("--{field} is required when the row does not exist yet"));
+    }
+    Ok(())
+}
+
+/// Defaults for a new backend.
+fn new_backend_body(name: &str) -> Value {
+    json!({
+        "id": "", "name": name, "kind": "llamacpp", "base_url": "", "api_key": null,
+        "clear_api_key": false, "enabled": true, "manual_voices": []
+    })
+}
+
+/// Defaults for a new model alias.
+fn new_alias_body(alias: &str) -> Value {
+    json!({
+        "id": "", "alias_name": alias, "backend_id": "", "upstream_model": "", "modality": "text",
+        "default_params": {}, "input_modalities": ["text", "image"], "output_modalities": ["text"],
+        "supported_parameters": ["temperature", "top_p", "max_tokens", "stop", "seed", "tools", "tool_choice"],
+        "context_override": null, "enabled": true
+    })
+}
+
+/// Defaults for a new voice alias.
+fn new_voice_body(alias: &str) -> Value {
+    json!({
+        "id": "", "alias_name": alias, "backend_id": "", "upstream_model": null,
+        "upstream_voice": "", "enabled": true
+    })
+}
+
+/// Defaults for a new client profile. A new profile reaches no model until an operator exposes one.
+fn new_client_body(name: &str) -> Value {
+    json!({
+        "id": "", "name": name, "description": null, "allow_all_models": false,
+        "capture_bodies": false, "default_params": {}, "enabled": true, "created_at": ""
+    })
+}
+
+/// Defaults for a new client model exposure.
+fn new_exposure_body(client_id: &str, model_name: &str) -> Value {
+    json!({
+        "id": "", "client_id": client_id, "model_name": model_name, "backend_id": null,
+        "upstream_model": null, "input_modalities": ["text", "image"],
+        "output_modalities": ["text"],
+        "supported_parameters": ["temperature", "top_p", "max_tokens", "stop", "seed", "tools", "tool_choice"],
+        "context_override": null, "param_overrides": {}, "enabled": true
+    })
+}
+
+/// Parses an optional JSON flag.
+fn parse_json_flag(flag: &str, raw: Option<&str>) -> Result<Option<Value>, String> {
+    match raw {
+        Some(text) => serde_json::from_str::<Value>(text)
+            .map(Some)
+            .map_err(|e| format!("invalid {flag} JSON: {e}")),
+        None => Ok(None),
+    }
+}
+
 #[derive(Subcommand, Debug)]
 pub enum CtlCommand {
     /// Show UEM server status, storage paths, and counts
@@ -16,18 +198,18 @@ pub enum CtlCommand {
         id: Option<String>,
         #[arg(long)]
         name: String,
-        #[arg(long, default_value = "llamacpp")]
-        kind: String,
         #[arg(long)]
-        url: String,
+        kind: Option<String>,
+        #[arg(long)]
+        url: Option<String>,
         #[arg(long)]
         api_key: Option<String>,
         #[arg(long, default_value_t = false)]
         clear_api_key: bool,
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-        enabled: bool,
+        #[arg(long, action = clap::ArgAction::Set)]
+        enabled: Option<bool>,
         #[arg(long, value_delimiter = ',')]
-        voices: Vec<String>,
+        voices: Option<Vec<String>>,
     },
     /// Delete a backend by ID
     DeleteBackend { id: String },
@@ -42,23 +224,23 @@ pub enum CtlCommand {
         #[arg(long)]
         alias: String,
         #[arg(long)]
-        backend_id: String,
+        backend_id: Option<String>,
         #[arg(long)]
-        upstream_model: String,
-        #[arg(long, default_value = "text")]
-        modality: String,
-        #[arg(long, value_delimiter = ',', default_values_t = vec!["text".to_string(), "image".to_string()])]
-        input_modalities: Vec<String>,
-        #[arg(long, value_delimiter = ',', default_values_t = vec!["text".to_string()])]
-        output_modalities: Vec<String>,
-        #[arg(long, value_delimiter = ',', default_values_t = vec!["temperature".to_string(), "top_p".to_string(), "max_tokens".to_string(), "stop".to_string(), "seed".to_string(), "tools".to_string(), "tool_choice".to_string()])]
-        supported_parameters: Vec<String>,
+        upstream_model: Option<String>,
+        #[arg(long)]
+        modality: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        input_modalities: Option<Vec<String>>,
+        #[arg(long, value_delimiter = ',')]
+        output_modalities: Option<Vec<String>>,
+        #[arg(long, value_delimiter = ',')]
+        supported_parameters: Option<Vec<String>>,
         #[arg(long)]
         context_override: Option<i64>,
-        #[arg(long, default_value = "{}")]
-        default_params: String,
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-        enabled: bool,
+        #[arg(long)]
+        default_params: Option<String>,
+        #[arg(long, action = clap::ArgAction::Set)]
+        enabled: Option<bool>,
     },
     /// Delete a model alias by ID
     DeleteAlias { id: String },
@@ -71,13 +253,13 @@ pub enum CtlCommand {
         #[arg(long)]
         alias: String,
         #[arg(long)]
-        backend_id: String,
+        backend_id: Option<String>,
         #[arg(long)]
-        upstream_voice: String,
+        upstream_voice: Option<String>,
         #[arg(long)]
         upstream_model: Option<String>,
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-        enabled: bool,
+        #[arg(long, action = clap::ArgAction::Set)]
+        enabled: Option<bool>,
     },
     /// Delete a voice alias by ID
     DeleteVoice { id: String },
@@ -91,14 +273,14 @@ pub enum CtlCommand {
         name: String,
         #[arg(long)]
         description: Option<String>,
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-        allow_all: bool,
-        #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
-        capture_bodies: bool,
-        #[arg(long, default_value = "{}")]
-        default_params: String,
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-        enabled: bool,
+        #[arg(long, action = clap::ArgAction::Set)]
+        allow_all: Option<bool>,
+        #[arg(long, action = clap::ArgAction::Set)]
+        capture_bodies: Option<bool>,
+        #[arg(long)]
+        default_params: Option<String>,
+        #[arg(long, action = clap::ArgAction::Set)]
+        enabled: Option<bool>,
     },
     /// Delete a client profile by ID
     DeleteClient { id: String },
@@ -119,18 +301,18 @@ pub enum CtlCommand {
         backend_id: Option<String>,
         #[arg(long)]
         upstream_model: Option<String>,
-        #[arg(long, value_delimiter = ',', default_values_t = vec!["text".to_string(), "image".to_string()])]
-        input_modalities: Vec<String>,
-        #[arg(long, value_delimiter = ',', default_values_t = vec!["text".to_string()])]
-        output_modalities: Vec<String>,
-        #[arg(long, value_delimiter = ',', default_values_t = vec!["temperature".to_string(), "top_p".to_string(), "max_tokens".to_string(), "stop".to_string(), "seed".to_string(), "tools".to_string(), "tool_choice".to_string()])]
-        supported_parameters: Vec<String>,
+        #[arg(long, value_delimiter = ',')]
+        input_modalities: Option<Vec<String>>,
+        #[arg(long, value_delimiter = ',')]
+        output_modalities: Option<Vec<String>>,
+        #[arg(long, value_delimiter = ',')]
+        supported_parameters: Option<Vec<String>>,
         #[arg(long)]
         context_override: Option<i64>,
-        #[arg(long, default_value = "{}")]
-        param_overrides: String,
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-        enabled: bool,
+        #[arg(long)]
+        param_overrides: Option<String>,
+        #[arg(long, action = clap::ArgAction::Set)]
+        enabled: Option<bool>,
     },
     /// Delete a client model exposure by ID
     DeleteExposure { id: String },
@@ -144,25 +326,28 @@ pub enum CtlCommand {
         role: String,
         #[arg(long)]
         client_id: Option<String>,
+        /// Create the key even when one with the same name and role already exists
+        #[arg(long, default_value_t = false)]
+        force: bool,
     },
     /// Revoke an API key by ID
     RevokeKey { id: String },
     /// Configure Open WebUI sync settings
     SetOwu {
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-        enabled: bool,
+        #[arg(long, action = clap::ArgAction::Set)]
+        enabled: Option<bool>,
         #[arg(long)]
-        base_url: String,
-        #[arg(long, default_value = "")]
-        api_key: String,
+        base_url: Option<String>,
+        #[arg(long)]
+        api_key: Option<String>,
         #[arg(long, default_value_t = false)]
         clear_api_key: bool,
         #[arg(long)]
         client_id: Option<String>,
-        #[arg(long, default_value_t = 1.0)]
-        compact_ratio: f64,
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-        sync_capabilities: bool,
+        #[arg(long)]
+        compact_ratio: Option<f64>,
+        #[arg(long, action = clap::ArgAction::Set)]
+        sync_capabilities: Option<bool>,
     },
     /// Trigger Open WebUI sync now
     SyncOwu,
@@ -300,20 +485,24 @@ pub async fn run_ctl(
             enabled,
             voices,
         } => {
-            post(
-                "/api/admin/backends",
-                json!({
-                    "id": id,
-                    "name": name,
-                    "kind": kind,
-                    "base_url": url,
-                    "api_key": api_key,
-                    "clear_api_key": clear_api_key,
-                    "enabled": enabled,
-                    "manual_voices": voices
-                }),
-            )
-            .await
+            // Read-modify-write: a rerun must not reset the fields the operator did not pass.
+            let stored = find_stored_row(&client, base, token, &BACKENDS, id.as_deref().unwrap_or(""), &name, None).await?;
+            require_on_create(stored.as_ref(), "url", url.as_deref())?;
+            let mut body = stored.unwrap_or_else(|| new_backend_body(&name));
+            apply_flags(
+                &mut body,
+                &[
+                    ("kind", kind.map(|v| json!(v))),
+                    ("base_url", url.map(|v| json!(v))),
+                    ("api_key", api_key.map(|v| json!(v))),
+                    ("enabled", enabled.map(|v| json!(v))),
+                    ("manual_voices", voices.map(|v| json!(v))),
+                ],
+            );
+            body["clear_api_key"] = json!(clear_api_key);
+            // The identity field always comes from the command line, so `--id` can rename.
+            body["name"] = json!(name);
+            post("/api/admin/backends", body).await
         }
         CtlCommand::DeleteBackend { id } => del(&format!("/api/admin/backends/{id}")).await,
         CtlCommand::Poll => post("/api/admin/poll", json!({})).await,
@@ -331,25 +520,37 @@ pub async fn run_ctl(
             default_params,
             enabled,
         } => {
-            let dp: Value = serde_json::from_str(&default_params)
-                .map_err(|e| format!("invalid --default-params JSON: {e}"))?;
-            post(
-                "/api/admin/aliases",
-                json!({
-                    "id": id,
-                    "alias_name": alias,
-                    "backend_id": backend_id,
-                    "upstream_model": upstream_model,
-                    "modality": modality,
-                    "default_params": dp,
-                    "input_modalities": input_modalities,
-                    "output_modalities": output_modalities,
-                    "supported_parameters": supported_parameters,
-                    "context_override": context_override,
-                    "enabled": enabled
-                }),
-            )
-            .await
+            let dp = parse_json_flag("--default-params", default_params.as_deref())?;
+            let stored =
+                find_stored_row(&client, base, token, &ALIASES, &id, &alias, None).await?;
+            require_on_create(stored.as_ref(), "backend-id", backend_id.as_deref())?;
+            require_on_create(stored.as_ref(), "upstream-model", upstream_model.as_deref())?;
+            let mut body = stored.unwrap_or_else(|| new_alias_body(&alias));
+            apply_flags(
+                &mut body,
+                &[
+                    ("backend_id", backend_id.map(|v| json!(v))),
+                    ("upstream_model", upstream_model.map(|v| json!(v))),
+                    ("modality", modality.map(|v| json!(v))),
+                    ("default_params", dp),
+                    (
+                        "input_modalities",
+                        input_modalities.map(|v| json!(v)),
+                    ),
+                    (
+                        "output_modalities",
+                        output_modalities.map(|v| json!(v)),
+                    ),
+                    (
+                        "supported_parameters",
+                        supported_parameters.map(|v| json!(v)),
+                    ),
+                    ("context_override", context_override.map(|v| json!(v))),
+                    ("enabled", enabled.map(|v| json!(v))),
+                ],
+            );
+            body["alias_name"] = json!(alias);
+            post("/api/admin/aliases", body).await
         }
         CtlCommand::DeleteAlias { id } => del(&format!("/api/admin/aliases/{id}")).await,
         CtlCommand::Voices => get("/api/admin/voice-aliases").await,
@@ -361,18 +562,22 @@ pub async fn run_ctl(
             upstream_model,
             enabled,
         } => {
-            post(
-                "/api/admin/voice-aliases",
-                json!({
-                    "id": id,
-                    "alias_name": alias,
-                    "backend_id": backend_id,
-                    "upstream_model": upstream_model,
-                    "upstream_voice": upstream_voice,
-                    "enabled": enabled
-                }),
-            )
-            .await
+            let stored = find_stored_row(&client, base, token, &VOICE_ALIASES, &id, &alias, None)
+                .await?;
+            require_on_create(stored.as_ref(), "backend-id", backend_id.as_deref())?;
+            require_on_create(stored.as_ref(), "upstream-voice", upstream_voice.as_deref())?;
+            let mut body = stored.unwrap_or_else(|| new_voice_body(&alias));
+            apply_flags(
+                &mut body,
+                &[
+                    ("backend_id", backend_id.map(|v| json!(v))),
+                    ("upstream_voice", upstream_voice.map(|v| json!(v))),
+                    ("upstream_model", upstream_model.map(|v| json!(v))),
+                    ("enabled", enabled.map(|v| json!(v))),
+                ],
+            );
+            body["alias_name"] = json!(alias);
+            post("/api/admin/voice-aliases", body).await
         }
         CtlCommand::DeleteVoice { id } => del(&format!("/api/admin/voice-aliases/{id}")).await,
         CtlCommand::Clients => get("/api/admin/clients").await,
@@ -385,22 +590,21 @@ pub async fn run_ctl(
             default_params,
             enabled,
         } => {
-            let dp: Value = serde_json::from_str(&default_params)
-                .map_err(|e| format!("invalid --default-params JSON: {e}"))?;
-            post(
-                "/api/admin/clients",
-                json!({
-                    "id": id,
-                    "name": name,
-                    "description": description,
-                    "allow_all_models": allow_all,
-                    "capture_bodies": capture_bodies,
-                    "default_params": dp,
-                    "enabled": enabled,
-                    "created_at": ""
-                }),
-            )
-            .await
+            let dp = parse_json_flag("--default-params", default_params.as_deref())?;
+            let stored = find_stored_row(&client, base, token, &CLIENTS, &id, &name, None).await?;
+            let mut body = stored.unwrap_or_else(|| new_client_body(&name));
+            apply_flags(
+                &mut body,
+                &[
+                    ("description", description.map(|v| json!(v))),
+                    ("allow_all_models", allow_all.map(|v| json!(v))),
+                    ("capture_bodies", capture_bodies.map(|v| json!(v))),
+                    ("default_params", dp),
+                    ("enabled", enabled.map(|v| json!(v))),
+                ],
+            );
+            body["name"] = json!(name);
+            post("/api/admin/clients", body).await
         }
         CtlCommand::DeleteClient { id } => del(&format!("/api/admin/clients/{id}")).await,
         CtlCommand::Exposures { client_id } => {
@@ -425,25 +629,43 @@ pub async fn run_ctl(
             param_overrides,
             enabled,
         } => {
-            let po: Value = serde_json::from_str(&param_overrides)
-                .map_err(|e| format!("invalid --param-overrides JSON: {e}"))?;
-            post(
-                "/api/admin/exposures",
-                json!({
-                    "id": id,
-                    "client_id": client_id,
-                    "model_name": model_name,
-                    "backend_id": backend_id,
-                    "upstream_model": upstream_model,
-                    "input_modalities": input_modalities,
-                    "output_modalities": output_modalities,
-                    "supported_parameters": supported_parameters,
-                    "context_override": context_override,
-                    "param_overrides": po,
-                    "enabled": enabled
-                }),
+            let po = parse_json_flag("--param-overrides", param_overrides.as_deref())?;
+            let stored = find_stored_row(
+                &client,
+                base,
+                token,
+                &EXPOSURES,
+                &id,
+                &model_name,
+                Some(client_id.as_str()),
             )
-            .await
+            .await?;
+            let mut body = stored.unwrap_or_else(|| new_exposure_body(&client_id, &model_name));
+            apply_flags(
+                &mut body,
+                &[
+                    ("backend_id", backend_id.map(|v| json!(v))),
+                    ("upstream_model", upstream_model.map(|v| json!(v))),
+                    (
+                        "input_modalities",
+                        input_modalities.map(|v| json!(v)),
+                    ),
+                    (
+                        "output_modalities",
+                        output_modalities.map(|v| json!(v)),
+                    ),
+                    (
+                        "supported_parameters",
+                        supported_parameters.map(|v| json!(v)),
+                    ),
+                    ("context_override", context_override.map(|v| json!(v))),
+                    ("param_overrides", po),
+                    ("enabled", enabled.map(|v| json!(v))),
+                ],
+            );
+            body["client_id"] = json!(client_id);
+            body["model_name"] = json!(model_name);
+            post("/api/admin/exposures", body).await
         }
         CtlCommand::DeleteExposure { id } => del(&format!("/api/admin/exposures/{id}")).await,
         CtlCommand::Keys => get("/api/admin/keys").await,
@@ -451,7 +673,20 @@ pub async fn run_ctl(
             name,
             role,
             client_id,
+            force,
         } => {
+            // A rerun used to mint a second live key with the same name. Refuse unless --force.
+            if !force {
+                let dup =
+                    find_stored_row(&client, base, token, &KEYS, "", &name, Some(role.as_str()))
+                        .await?;
+                if let Some(row) = dup {
+                    return Err(format!(
+                        "an API key named '{name}' with role '{role}' already exists (id '{}'); pass --force to create another",
+                        row["id"].as_str().unwrap_or("unknown")
+                    ));
+                }
+            }
             post(
                 "/api/admin/keys",
                 json!({ "name": name, "role": role, "client_id": client_id }),
@@ -468,19 +703,36 @@ pub async fn run_ctl(
             compact_ratio,
             sync_capabilities,
         } => {
-            post(
-                "/api/admin/owu",
+            // Open WebUI sync is one stored object: read it first, then overwrite the passed flags.
+            let settings = fetch_settings_json().await?;
+            let configured = settings["owu"].is_object();
+            if !configured && base_url.as_deref().unwrap_or("").trim().is_empty() {
+                return Err(
+                    "--base-url is required when Open WebUI sync is not configured yet".to_string(),
+                );
+            }
+            let mut body = if configured {
+                settings["owu"].clone()
+            } else {
                 json!({
-                    "enabled": enabled,
-                    "base_url": base_url,
-                    "api_key": api_key,
-                    "clear_api_key": clear_api_key,
-                    "client_id": client_id,
-                    "compact_ratio": compact_ratio,
-                    "sync_capabilities": sync_capabilities
-                }),
-            )
-            .await
+                    "enabled": true, "base_url": "", "client_id": null,
+                    "compact_ratio": 1.0, "sync_capabilities": true,
+                    "last_sync_at": null, "last_sync_status": null
+                })
+            };
+            apply_flags(
+                &mut body,
+                &[
+                    ("enabled", enabled.map(|v| json!(v))),
+                    ("base_url", base_url.map(|v| json!(v))),
+                    ("api_key", api_key.map(|v| json!(v))),
+                    ("client_id", client_id.map(|v| json!(v))),
+                    ("compact_ratio", compact_ratio.map(|v| json!(v))),
+                    ("sync_capabilities", sync_capabilities.map(|v| json!(v))),
+                ],
+            );
+            body["clear_api_key"] = json!(clear_api_key);
+            post("/api/admin/owu", body).await
         }
         CtlCommand::SyncOwu => post("/api/admin/owu/sync", json!({})).await,
         CtlCommand::Settings => get("/api/admin/settings").await,
@@ -551,4 +803,80 @@ pub async fn run_ctl(
         return Err(format!("server returned HTTP {status}"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `ctl add-client` on an existing profile keeps every field the operator did not pass.
+    #[test]
+    fn add_client_rerun_keeps_untouched_fields() {
+        let mut body = json!({
+            "id": "c1",
+            "name": "open-webui",
+            "description": "Open WebUI bridge",
+            "allow_all_models": false,
+            "capture_bodies": false,
+            "default_params": {"temperature": 0.2},
+            "enabled": true,
+            "created_at": "2026-01-01T00:00:00Z"
+        });
+        apply_flags(
+            &mut body,
+            &[
+                ("description", None),
+                ("allow_all_models", None),
+                ("capture_bodies", Some(json!(true))),
+                ("default_params", None),
+                ("enabled", None),
+            ],
+        );
+        assert_eq!(body["id"], json!("c1"));
+        assert_eq!(body["allow_all_models"], json!(false));
+        assert_eq!(body["capture_bodies"], json!(true));
+        assert_eq!(body["default_params"], json!({"temperature": 0.2}));
+        assert_eq!(body["description"], json!("Open WebUI bridge"));
+        assert_eq!(body["created_at"], json!("2026-01-01T00:00:00Z"));
+    }
+
+    /// A new profile starts with no model access and no raw body capture.
+    #[test]
+    fn add_client_create_defaults_are_least_privilege() {
+        let mut body = new_client_body("lab-box");
+        apply_flags(
+            &mut body,
+            &[
+                ("description", None),
+                ("allow_all_models", None),
+                ("capture_bodies", None),
+                ("default_params", None),
+                ("enabled", None),
+            ],
+        );
+        assert_eq!(body["name"], json!("lab-box"));
+        assert_eq!(body["allow_all_models"], json!(false));
+        assert_eq!(body["capture_bodies"], json!(false));
+        assert_eq!(body["default_params"], json!({}));
+        assert_eq!(body["enabled"], json!(true));
+    }
+
+    /// A create fails before the request when the server cannot guess a required field.
+    #[test]
+    fn create_requires_the_fields_the_server_cannot_guess() {
+        assert!(require_on_create(None, "backend-id", Some("b1")).is_ok());
+        assert!(require_on_create(None, "backend-id", None).is_err());
+        assert!(require_on_create(None, "backend-id", Some("  ")).is_err());
+        assert!(require_on_create(Some(&json!({"id": "b1"})), "backend-id", None).is_ok());
+    }
+
+    /// A bad JSON flag reports the flag name, not a serde position.
+    #[test]
+    fn json_flags_report_their_name() {
+        let good = parse_json_flag("--default-params", Some("{\"temperature\": 0.2}")).unwrap();
+        assert_eq!(good, Some(json!({"temperature": 0.2})));
+        assert!(parse_json_flag("--default-params", None).unwrap().is_none());
+        let err = parse_json_flag("--default-params", Some("{oops")).unwrap_err();
+        assert!(err.contains("--default-params"), "{err}");
+    }
 }

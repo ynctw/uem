@@ -155,3 +155,26 @@ after 60 seconds instead of waiting for a whole interval.
 - A client without `allow_all_models` must have an exposure that reaches the alias backend, and the
   alias `upstream_model` when the alias sets one. Otherwise `/v1/audio/speech` returns `403`, and the
   alias does not appear in the voice list.
+
+## `ctl` update rules
+
+`ctl add-backend`, `add-alias`, `add-voice`, `add-client`, `add-exposure`, and `set-owu` are
+read-modify-write. The CLI first reads the stored row, then sends the stored values with only the
+flags the operator typed on top. A rerun therefore never resets a flag the operator left out.
+
+- The CLI finds a row by `--id` first, then by its unique name (`name`, `alias_name`, or
+  `client_id` + `model_name`).
+- When no row exists, the CLI creates one with these defaults: backend `kind=llamacpp`; alias
+  `modality=text` with the standard modality and parameter lists; client
+  `allow_all_models=false`, `capture_bodies=false`, `default_params={}`; Open WebUI sync
+  `enabled=true`.
+- A create also needs the fields the server cannot guess: `--url` for a new backend, `--backend-id`
+  and `--upstream-model` for a new model alias, `--backend-id` and `--upstream-voice` for a new voice
+  alias, `--base-url` for the first `set-owu`. The CLI stops with an error instead of posting an
+  incomplete row.
+- Boolean flags always take a value: `--enabled false`, `--allow-all true`. Omitting the flag leaves
+  the stored value in place.
+- `create-key` refuses when a key with the same name and role already exists. It names the existing
+  key id in the error. Pass `--force` to mint a second key anyway.
+- `api_key` is never read back from the server. A rerun without `--api-key` keeps the stored key.
+  `--clear-api-key` removes it.
