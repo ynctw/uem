@@ -62,6 +62,29 @@ impl RuntimeConfig {
         }
     }
 
+    /// Test-only configuration rooted at `root`, so every path stays inside one temp directory.
+    #[cfg(test)]
+    pub fn for_test(root: &std::path::Path) -> Self {
+        Self {
+            listen_addr: "127.0.0.1:0".to_string(),
+            data_dir: root.join("data"),
+            scratch_dir: root.join("scratch"),
+            log_dir: root.join("logs"),
+            archive_dir: root.join("archive"),
+            flush_interval_minutes: 720,
+            archive_after_days: 30,
+            scratch_max_bodies: 50,
+            poll_interval_seconds: 30,
+            tls_cert_file: None,
+            tls_key_file: None,
+            custom_ca_bundle: None,
+            admin_username: "admin".to_string(),
+            admin_password: Some("test-admin-password".to_string()),
+            metrics_bearer_token: None,
+            allow_unauthenticated_default: false,
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.tls_cert_file.is_some() ^ self.tls_key_file.is_some() {
             return Err(

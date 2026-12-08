@@ -9,6 +9,8 @@ mod proxy;
 mod telemetry;
 mod tls;
 mod traits;
+#[cfg(test)]
+mod testutil;
 
 use axum::{
     extract::DefaultBodyLimit,
@@ -213,77 +215,7 @@ async fn run_server() -> Result<(), String> {
         });
     }
 
-    // Inference routes allow permissive CORS for browser harnesses; admin routes stay same-origin
-    let inference_routes = Router::new()
-        .route("/v1/models", get(proxy::handle_list_models))
-        .route("/v1/chat/completions", post(proxy::handle_chat_completions))
-        .route("/v1/completions", post(proxy::handle_completions))
-        .route("/v1/embeddings", post(proxy::handle_embeddings))
-        .route("/v1/audio/speech", post(proxy::handle_audio_speech))
-        .route("/v1/audio/transcriptions", post(proxy::handle_audio_transcriptions))
-        .route("/v1/audio/voices", get(proxy::handle_list_voices))
-        .route("/v1/voices", get(proxy::handle_list_voices))
-        .route("/v1/images/generations", post(proxy::handle_images_generations))
-        .route("/v1/images/edits", post(proxy::handle_images_edits))
-        .route("/v1/videos/generations", post(proxy::handle_videos_generations))
-        .route("/v1/videos/generations/{id}", get(proxy::handle_videos_status))
-        .layer(CorsLayer::permissive());
-
-    let app = Router::new()
-        .route("/", get(admin_api::serve_index))
-        .route("/api/auth/login", post(admin_api::handle_login))
-        .route("/api/auth/logout", post(admin_api::handle_logout))
-        .route("/api/auth/me", get(admin_api::handle_me))
-        .route("/api/auth/password", post(admin_api::handle_change_password))
-        .route("/api/admin/status", get(admin_api::handle_status))
-        .route(
-            "/api/admin/backends",
-            get(admin_api::handle_list_backends).post(admin_api::handle_upsert_backend),
-        )
-        .route("/api/admin/backends/{id}", delete(admin_api::handle_delete_backend))
-        .route("/api/admin/poll", post(admin_api::handle_poll_now))
-        .route(
-            "/api/admin/aliases",
-            get(admin_api::handle_list_aliases).post(admin_api::handle_upsert_alias),
-        )
-        .route("/api/admin/aliases/{id}", delete(admin_api::handle_delete_alias))
-        .route(
-            "/api/admin/voice-aliases",
-            get(admin_api::handle_list_voice_aliases).post(admin_api::handle_upsert_voice_alias),
-        )
-        .route(
-            "/api/admin/voice-aliases/{id}",
-            delete(admin_api::handle_delete_voice_alias),
-        )
-        .route(
-            "/api/admin/clients",
-            get(admin_api::handle_list_clients).post(admin_api::handle_upsert_client),
-        )
-        .route("/api/admin/clients/{id}", delete(admin_api::handle_delete_client))
-        .route(
-            "/api/admin/exposures",
-            get(admin_api::handle_list_exposures).post(admin_api::handle_upsert_exposure),
-        )
-        .route("/api/admin/exposures/{id}", delete(admin_api::handle_delete_exposure))
-        .route(
-            "/api/admin/keys",
-            get(admin_api::handle_list_keys).post(admin_api::handle_create_key),
-        )
-        .route("/api/admin/keys/{id}", delete(admin_api::handle_revoke_key))
-        .route(
-            "/api/admin/settings",
-            get(admin_api::handle_get_settings).post(admin_api::handle_set_settings),
-        )
-        .route("/api/admin/owu", post(admin_api::handle_set_owu))
-        .route("/api/admin/owu/sync", post(admin_api::handle_owu_sync_now))
-        .route("/api/admin/flush", post(admin_api::handle_flush_now))
-        .route("/api/admin/logs", get(admin_api::handle_get_logs))
-        .route("/api/admin/logs/{request_id}/body", get(admin_api::handle_get_body))
-        .route("/api/admin/inspector/stream", get(admin_api::handle_inspector_stream))
-        .route("/metrics", get(admin_api::handle_metrics))
-        .merge(inference_routes)
-        .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
-        .with_state(state.clone());
+    let app = build_router(state.clone());
 
     let addr: SocketAddr = cfg
         .listen_addr
@@ -346,6 +278,137 @@ async fn run_server() -> Result<(), String> {
     }
 
     serve_res
+}
+
+/// Builds the full application router. `run_server` and the in-process router tests share this
+/// function so the tests exercise the real route table, layers, and body limits.
+fn build_router(state: Arc<proxy::AppState>) -> Router {
+    // Inference routes allow permissive CORS for browser harnesses; admin routes stay same-origin
+    let inference_routes = Router::new()
+        .route("/v1/models", get(proxy::handle_list_models))
+        .route("/v1/chat/completions", post(proxy::handle_chat_completions))
+        .route("/v1/completions", post(proxy::handle_completions))
+        .route("/v1/embeddings", post(proxy::handle_embeddings))
+        .route("/v1/audio/speech", post(proxy::handle_audio_speech))
+        .route("/v1/audio/transcriptions", post(proxy::handle_audio_transcriptions))
+        .route("/v1/audio/voices", get(proxy::handle_list_voices))
+        .route("/v1/voices", get(proxy::handle_list_voices))
+        .route("/v1/images/generations", post(proxy::handle_images_generations))
+        .route("/v1/images/edits", post(proxy::handle_images_edits))
+        .route("/v1/videos/generations", post(proxy::handle_videos_generations))
+        .route("/v1/videos/generations/{id}", get(proxy::handle_videos_status))
+        .layer(CorsLayer::permissive());
+
+    Router::new()
+        .route("/", get(admin_api::serve_index))
+        .route("/api/auth/login", post(admin_api::handle_login))
+        .route("/api/auth/logout", post(admin_api::handle_logout))
+        .route("/api/auth/me", get(admin_api::handle_me))
+        .route("/api/auth/password", post(admin_api::handle_change_password))
+        .route("/api/admin/status", get(admin_api::handle_status))
+        .route(
+            "/api/admin/backends",
+            get(admin_api::handle_list_backends).post(admin_api::handle_upsert_backend),
+        )
+        .route("/api/admin/backends/{id}", delete(admin_api::handle_delete_backend))
+        .route("/api/admin/poll", post(admin_api::handle_poll_now))
+        .route(
+            "/api/admin/aliases",
+            get(admin_api::handle_list_aliases).post(admin_api::handle_upsert_alias),
+        )
+        .route("/api/admin/aliases/{id}", delete(admin_api::handle_delete_alias))
+        .route(
+            "/api/admin/voice-aliases",
+            get(admin_api::handle_list_voice_aliases).post(admin_api::handle_upsert_voice_alias),
+        )
+        .route(
+            "/api/admin/voice-aliases/{id}",
+            delete(admin_api::handle_delete_voice_alias),
+        )
+        .route(
+            "/api/admin/clients",
+            get(admin_api::handle_list_clients).post(admin_api::handle_upsert_client),
+        )
+        .route("/api/admin/clients/{id}", delete(admin_api::handle_delete_client))
+        .route(
+            "/api/admin/exposures",
+            get(admin_api::handle_list_exposures).post(admin_api::handle_upsert_exposure),
+        )
+        .route("/api/admin/exposures/{id}", delete(admin_api::handle_delete_exposure))
+        .route(
+            "/api/admin/keys",
+            get(admin_api::handle_list_keys).post(admin_api::handle_create_key),
+        )
+        .route("/api/admin/keys/{id}", delete(admin_api::handle_revoke_key))
+        .route(
+            "/api/admin/settings",
+            get(admin_api::handle_get_settings).post(admin_api::handle_set_settings),
+        )
+        .route("/api/admin/owu", post(admin_api::handle_set_owu))
+        .route("/api/admin/owu/sync", post(admin_api::handle_owu_sync_now))
+        .route("/api/admin/flush", post(admin_api::handle_flush_now))
+        .route("/api/admin/logs", get(admin_api::handle_get_logs))
+        .route("/api/admin/logs/{request_id}/body", get(admin_api::handle_get_body))
+        .route("/api/admin/inspector/stream", get(admin_api::handle_inspector_stream))
+        .route("/metrics", get(admin_api::handle_metrics))
+        .merge(inference_routes)
+        .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
+        .with_state(state)
+}
+
+#[cfg(test)]
+mod router_tests {
+    use crate::testutil::*;
+    use axum::http::StatusCode;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn models_fail_closed_and_a_client_key_sees_its_exposure() {
+        let env = TestEnv::new().await;
+        let (status, _) = status_of(env.state.clone(), get_req("/v1/models", None)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, text) = status_of(
+            env.state.clone(),
+            get_req("/v1/models", Some(&env.client_key)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(text.contains("\"object\":\"list\""), "{text}");
+        assert!(text.contains("alpha"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn chat_completion_proxies_to_the_backend_and_records_one_row() {
+        let env = TestEnv::new().await;
+        let body = json!({"model": "alpha", "messages": [{"role": "user", "content": "hi"}]});
+        let (status, text) = status_of(
+            env.state.clone(),
+            post_json("/v1/chat/completions", Some(&env.client_key), body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert!(text.contains("cmpl-test"), "{text}");
+        assert_eq!(env.mock.last_path(), "/v1/chat/completions");
+        assert_eq!(env.mock.last_body_json()["model"], "alpha");
+
+        let rows = env.recorded_requests(10);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, 200);
+        assert_eq!(rows[0].endpoint, "/v1/chat/completions");
+    }
+
+    #[tokio::test]
+    async fn unknown_model_is_rejected_for_a_restricted_client() {
+        let env = TestEnv::new().await;
+        let body = json!({"model": "beta", "messages": [{"role": "user", "content": "hi"}]});
+        let (status, text) = status_of(
+            env.state.clone(),
+            post_json("/v1/chat/completions", Some(&env.client_key), body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
+    }
 }
 
 async fn shutdown_signal() {
