@@ -10,8 +10,32 @@ use std::time::Duration;
 pub struct OwuSyncResult {
     pub synced_count: usize,
     pub skipped_count: usize,
+    pub retired_count: usize,
     pub updated_models: Vec<String>,
     pub message: String,
+}
+
+/// Why one Open WebUI sync attempt stopped. Callers map each case to its own answer.
+#[derive(Debug)]
+pub enum OwuSyncError {
+    /// Sync is disabled, or `base_url` / `api_key` are not configured.
+    Disabled,
+    /// A discovery pass or another sync holds the single-flight gate.
+    Busy,
+    /// Open WebUI answered with an error, or was unreachable.
+    Remote(String),
+}
+
+impl std::fmt::Display for OwuSyncError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OwuSyncError::Disabled => f.write_str("Open WebUI sync is disabled or not configured"),
+            OwuSyncError::Busy => {
+                f.write_str("a discovery pass or Open WebUI sync is already running")
+            }
+            OwuSyncError::Remote(msg) => f.write_str(msg),
+        }
+    }
 }
 
 /// Writes the Open WebUI sync status on the blocking pool. The write also rebuilds the config
@@ -24,42 +48,47 @@ async fn record_sync_status(db: &ConfigDb, msg: &str) {
 
 /// Non-destructively syncs discovered context limits (`params.compact_token_threshold`)
 /// and optional capabilities into Open WebUI via `GET /api/v1/models/export` (fallback `/api/v1/models`)
-/// + `POST /api/v1/models/import`.
+/// + `POST /api/v1/models/import`, then retires models an earlier sync imported and this sync
+/// no longer covers.
 pub async fn sync_open_webui(
     client: &Client,
     db: &ConfigDb,
     telemetry: &TelemetryStore,
     actor: &str,
-) -> Result<OwuSyncResult, String> {
+) -> Result<OwuSyncResult, OwuSyncError> {
     // One sync at a time, shared with discovery. A second trigger returns at once instead of
     // stacking a second import.
     let Ok(_gate) = crate::discovery::POLL_GATE.try_lock() else {
-        return Err("a discovery pass or Open WebUI sync is already running".to_string());
+        return Err(OwuSyncError::Busy);
     };
     let cfg = db.get_owu_config();
-    if cfg.base_url.trim().is_empty() || cfg.api_key.trim().is_empty() {
-        return Err("Open WebUI base_url and api_key must be configured".to_string());
+    if !cfg.enabled || cfg.base_url.trim().is_empty() || cfg.api_key.trim().is_empty() {
+        return Err(OwuSyncError::Disabled);
     }
     let base = cfg.base_url.trim_end_matches('/');
 
     let targets = collect_sync_targets(db, &cfg);
     if targets.is_empty() {
+        // "Nothing to sync" must never read as "retire every imported model".
         let msg = "no models with known context_length to sync".to_string();
         record_sync_status(db, &msg).await;
         return Ok(OwuSyncResult {
             synced_count: 0,
             skipped_count: 0,
+            retired_count: 0,
             updated_models: vec![],
             message: msg,
         });
     }
+    let mut target_ids: Vec<String> = targets.keys().cloned().collect();
+    target_ids.sort();
 
     let existing_json = match fetch_owu_models(client, base, &cfg.api_key).await {
         Ok(v) => v,
         Err(e) => {
             telemetry.inc_owu_sync(false);
             record_sync_status(db, &e).await;
-            return Err(e);
+            return Err(OwuSyncError::Remote(e));
         }
     };
 
@@ -150,7 +179,7 @@ pub async fn sync_open_webui(
                 telemetry.inc_owu_sync(false);
                 let msg = format!("OWU POST /api/v1/models/import failed: {e}");
                 record_sync_status(db, &msg).await;
-                return Err(msg);
+                return Err(OwuSyncError::Remote(msg));
             }
         };
 
@@ -161,18 +190,21 @@ pub async fn sync_open_webui(
             let msg = format!("OWU import HTTP {status}: {err_txt}");
             record_sync_status(db, &msg).await;
             telemetry.record_audit("sync", actor, &msg);
-            return Err(msg);
+            return Err(OwuSyncError::Remote(msg));
         }
     }
 
+    let retired_count = retire_stale_models(client, &cfg.api_key, base, db, &target_ids).await;
+
     let summary = format!(
-        "synced {} model(s), {} unchanged",
+        "synced {} model(s), {} unchanged, retired {} stale",
         updated_models.len(),
-        skipped_count
+        skipped_count,
+        retired_count
     );
     record_sync_status(db, &summary).await;
     telemetry.inc_owu_sync(true);
-    if !updated_models.is_empty() {
+    if !updated_models.is_empty() || retired_count > 0 {
         telemetry.record_audit(
             "sync",
             actor,
@@ -183,9 +215,52 @@ pub async fn sync_open_webui(
     Ok(OwuSyncResult {
         synced_count: updated_models.len(),
         skipped_count,
+        retired_count,
         updated_models,
         message: summary,
     })
+}
+
+/// Deletes OWU models an earlier sync imported and this sync no longer covers. A failed delete
+/// stays in the stored id set, so the next sync retries it.
+async fn retire_stale_models(
+    client: &Client,
+    api_key: &str,
+    base: &str,
+    db: &ConfigDb,
+    target_ids: &[String],
+) -> usize {
+    let db_c = db.clone();
+    let Ok(previous) = tokio::task::spawn_blocking(move || db_c.get_owu_imported_ids()).await else {
+        return 0;
+    };
+    let live: HashSet<&str> = target_ids.iter().map(String::as_str).collect();
+    let delete_url = format!("{base}/api/v1/models/model/delete");
+    let mut retired = 0usize;
+    let mut keep: Vec<String> = target_ids.to_vec();
+    for id in previous.iter().filter(|id| !live.contains(id.as_str())) {
+        let res = client
+            .post(&delete_url)
+            .bearer_auth(api_key)
+            .json(&json!({ "id": id }))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await;
+        match res {
+            Ok(r) if r.status().is_success() => retired += 1,
+            Ok(r) => {
+                tracing::warn!(model = %id, status = %r.status(), "OWU stale model delete failed");
+                keep.push(id.clone());
+            }
+            Err(e) => {
+                tracing::warn!(model = %id, error = %e, "OWU stale model delete failed");
+                keep.push(id.clone());
+            }
+        }
+    }
+    let db_c = db.clone();
+    let _ = tokio::task::spawn_blocking(move || db_c.set_owu_imported_ids(&keep)).await;
+    retired
 }
 
 async fn fetch_owu_models(client: &Client, base: &str, api_key: &str) -> Result<Value, String> {
@@ -238,18 +313,35 @@ fn default_model_form(id: &str, name: &str) -> Value {
 /// or sets `info: null` for uncustomized models) or an `/api/v1/models/export` `ModelForm` into a valid
 /// top-level `ModelForm` shape for `/api/v1/models/import`.
 fn normalize_owu_model_form(item: &Value, id: &str) -> Value {
-    if let Some(info) = item.get("info").and_then(|v| v.as_object()) {
+    let mut form = if let Some(info) = item.get("info").and_then(|v| v.as_object()) {
         if info.contains_key("params") || info.contains_key("meta") {
-            return Value::Object(info.clone());
+            Value::Object(info.clone())
+        } else {
+            default_model_form(
+                id,
+                item.get("name").and_then(|v| v.as_str()).unwrap_or(id),
+            )
         }
-    }
-    // Export format already has top-level `params` or `meta` without an `info` wrapper
-    if item.get("info").is_none() && (item.get("params").is_some() || item.get("meta").is_some()) {
-        return item.clone();
-    }
-    // Fallback `/api/v1/models` item where `info` is `null` or empty: build clean ModelForm
-    let name = item.get("name").and_then(|v| v.as_str()).unwrap_or(id);
-    default_model_form(id, name)
+    } else if item.get("params").is_some() || item.get("meta").is_some() {
+        // Export format already has top-level `params` or `meta` without an `info` wrapper.
+        item.clone()
+    } else {
+        // `/api/v1/models` item where `info` is `null` or empty: build a clean ModelForm.
+        default_model_form(
+            id,
+            item.get("name").and_then(|v| v.as_str()).unwrap_or(id),
+        )
+    };
+    // `/import` keys each record by `id`. Items whose `info` object lost `id` or `name` import
+    // as anonymous models, so re-add both on every path.
+    let name = form
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(id)
+        .to_string();
+    form["id"] = json!(id);
+    form["name"] = json!(name);
+    form
 }
 
 fn default_modalities_for_discovered(modality: &str) -> (Vec<String>, Vec<String>) {
@@ -323,13 +415,9 @@ fn collect_sync_targets(
                             })
                         })
                         .or_else(|| {
-                            snap.discovered_models
-                                .iter()
-                                .find(|d| {
-                                    d.upstream_id == ex.model_name
-                                        && enabled_backends.contains(d.backend_id.as_str())
-                                })
-                                .and_then(|d| d.context_length)
+                            // Same pick as the router: healthy-first, not first-in-table.
+                            crate::proxy::find_discovered_for_upstream(&snap, &ex.model_name)
+                                .and_then(|(_, d)| d.context_length)
                         })
                 }
             });
@@ -408,6 +496,32 @@ mod tests {
         assert!(norm.get("info").is_none());
         assert!(norm.get("params").unwrap().is_object());
         assert!(norm.get("meta").unwrap().is_object());
+    }
+
+    #[test]
+    fn normalize_owu_form_always_has_id() {
+        // Export item without `id` or `name`.
+        let raw = json!({ "params": { "compact_token_threshold": 128 }, "meta": {} });
+        let norm = normalize_owu_model_form(&raw, "brave");
+        assert_eq!(norm["id"], "brave");
+        assert_eq!(norm["name"], "brave");
+
+        // `/api/v1/models` item whose `info` object carries no identity keys.
+        let raw2 = json!({
+            "id": "brave",
+            "name": "Brave",
+            "info": { "params": { "a": 1 }, "meta": {} }
+        });
+        let norm2 = normalize_owu_model_form(&raw2, "brave");
+        assert_eq!(norm2["id"], "brave");
+        assert_eq!(norm2["name"], "Brave");
+        assert_eq!(norm2["params"]["a"], 1);
+
+        // `info` object that kept a different name: `id` still keys the record.
+        let raw3 = json!({ "id": "brave", "info": { "name": "Stored", "params": {} } });
+        let norm3 = normalize_owu_model_form(&raw3, "brave");
+        assert_eq!(norm3["id"], "brave");
+        assert_eq!(norm3["name"], "Stored");
     }
 
     #[test]

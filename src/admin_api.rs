@@ -7,7 +7,7 @@ use crate::db::{
     VoiceAlias,
 };
 use crate::discovery::poll_all_backends;
-use crate::owu::sync_open_webui;
+use crate::owu::{sync_open_webui, OwuSyncError};
 use crate::proxy::AppState;
 use crate::telemetry::{
     MAX_ARCHIVE_DAYS, MAX_FLUSH_MINUTES, MAX_POLL_SECONDS, MIN_ARCHIVE_DAYS, MIN_FLUSH_MINUTES,
@@ -501,7 +501,7 @@ pub async fn handle_poll_now(State(state): State<Arc<AppState>>, headers: Header
     let (owu_res, owu_err) = if state.db.get_owu_config().enabled {
         match sync_open_webui(&state.http, &state.db, &state.telemetry, &actor).await {
             Ok(r) => (Some(r), None),
-            Err(e) => (None, Some(e)),
+            Err(e) => (None, Some(e.to_string())),
         }
     } else {
         (None, None)
@@ -963,7 +963,14 @@ pub async fn handle_owu_sync_now(
     };
     match sync_open_webui(&state.http, &state.db, &state.telemetry, &actor).await {
         Ok(res) => Json(res).into_response(),
-        Err(e) => err(StatusCode::BAD_GATEWAY, &e),
+        Err(OwuSyncError::Disabled) => {
+            err(StatusCode::BAD_REQUEST, "Open WebUI sync is disabled or not configured")
+        }
+        Err(OwuSyncError::Busy) => err(
+            StatusCode::CONFLICT,
+            "a discovery pass or Open WebUI sync is already running",
+        ),
+        Err(e) => err(StatusCode::BAD_GATEWAY, &e.to_string()),
     }
 }
 

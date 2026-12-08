@@ -535,6 +535,74 @@ mod router_tests {
         assert!(text.contains("alpha"), "{text}");
     }
 
+    /// `GET /v1/models` and the router must resolve a duplicate upstream id to the same backend.
+    #[tokio::test]
+    async fn listing_and_routing_pick_the_same_backend() {
+        let env = TestEnv::new().await;
+        // Second backend for the same upstream id. Its discovery row is written first, so a
+        // first-match list scan would pick it even though it is unhealthy.
+        let second = env
+            .db
+            .upsert_backend(
+                None,
+                "mock-b".to_string(),
+                "llamacpp".to_string(),
+                env.mock.base_url.clone(),
+                None,
+                false,
+                true,
+                vec![],
+            )
+            .unwrap();
+        env.db
+            .update_backend_health_no_reload(&second.id, false, Some("down"));
+        env.db
+            .update_backend_health_no_reload(&env.backend_id, true, None);
+        let row = |backend_id: &str| crate::db::DiscoveredModel {
+            backend_id: backend_id.to_string(),
+            upstream_id: "alpha".to_string(),
+            modality: "text".to_string(),
+            context_length: Some(4096),
+            max_output_tokens: None,
+            raw_meta: json!({}),
+            updated_at: String::new(),
+        };
+        env.db
+            .replace_discovered_models_no_reload(&second.id, &[row(&second.id)]);
+        env.db
+            .replace_discovered_models_no_reload(&env.backend_id, &[row(&env.backend_id)]);
+        env.db.reload_snapshot().unwrap();
+
+        let open = env.add_client("listing", false);
+        env.add_exposure(&open.id, "alpha", None, None);
+        let key = env.new_client_key("listing-key", &open.id);
+
+        let (status, text) = status_of(env.state.clone(), get_req("/v1/models", Some(&key))).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let listed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let entry = listed["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == "alpha")
+            .expect("alpha is listed");
+        assert_eq!(entry["owned_by"], "mock-a", "{text}");
+
+        let snap = env.db.snapshot();
+        let (routed, _) =
+            crate::proxy::find_discovered_for_upstream(&snap, "alpha").expect("alpha routes");
+        assert_eq!(routed.name, entry["owned_by"].as_str().unwrap());
+
+        let body = json!({"model": "alpha", "messages": [{"role": "user", "content": "hi"}]});
+        let (status, _) = status_of(
+            env.state.clone(),
+            post_json("/v1/chat/completions", Some(&key), body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(env.mock.last_body_json()["model"], "alpha");
+    }
+
     #[tokio::test]
     async fn chat_completion_proxies_to_the_backend_and_records_one_row() {
         let env = TestEnv::new().await;
@@ -714,7 +782,7 @@ mod router_tests {
     #[tokio::test]
     async fn client_disconnect_cancels_the_pump_and_records_499() {
         let env = TestEnv::new().await;
-        env.mock.set_body(MockBody::Hang);
+        env.mock.set_body(MockBody::Quiet);
         let body = json!({
             "model": "alpha",
             "stream": true,
