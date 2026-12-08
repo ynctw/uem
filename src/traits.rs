@@ -3,6 +3,7 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 
 /// Context passed into `RouteResolver` for every incoming inference request.
 /// Kept self-contained so a future decision-model router can inspect client,
@@ -15,6 +16,7 @@ pub struct RouteRequestContext {
     pub endpoint: String,
     pub requested_model: String,
     pub requested_voice: Option<String>,
+    pub headers: HashMap<String, String>,
     pub payload_preview: Option<Value>,
 }
 
@@ -45,6 +47,12 @@ pub enum RouteError {
 /// without modifying the HTTP/SSE proxy layer.
 #[async_trait]
 pub trait RouteResolver: Send + Sync {
+    /// Return true only if this resolver inspects `ctx.payload_preview` or `ctx.headers`,
+    /// avoiding unnecessary per-request JSON cloning on the deterministic hot path.
+    fn needs_payload_preview(&self) -> bool {
+        false
+    }
+
     async fn resolve(&self, ctx: &RouteRequestContext) -> Result<RouteDecision, RouteError>;
 }
 
@@ -62,6 +70,11 @@ pub enum InterceptAction {
 /// a future decision-model safety shim implements this trait directly.
 #[async_trait]
 pub trait TrafficInterceptor: Send + Sync {
+    /// Return true only if `pre_forward` or `post_response` inspects request/response bodies.
+    fn needs_body(&self) -> bool {
+        false
+    }
+
     async fn pre_forward(
         &self,
         _ctx: &RouteRequestContext,

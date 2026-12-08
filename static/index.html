@@ -21,6 +21,7 @@
     button.btn { background:var(--accent); color:#0d1117; border:none; border-radius:6px; padding:7px 14px; font-weight:600; cursor:pointer; }
     button.btn.sec { background:#21262d; color:var(--fg); border:1px solid var(--border); }
     button.btn.danger { background:var(--err); color:#fff; }
+    button.btn.sm { padding:4px 9px; font-size:12px; }
     table { width:100%; border-collapse:collapse; font-size:13px; }
     th, td { text-align:left; padding:8px; border-bottom:1px solid var(--border); vertical-align:top; }
     th { color:var(--muted); font-weight:600; }
@@ -82,8 +83,11 @@
           </div>
           <div class="card">
             <h2>Open WebUI Sync</h2>
-            <div class="row"><label><input type="checkbox" id="owuEnabled" /> Enable Auto-Sync</label>
-              <label><input type="checkbox" id="owuCaps" /> Sync Capabilities</label></div>
+            <div class="row">
+              <label><input type="checkbox" id="owuEnabled" /> Enable Auto-Sync</label>
+              <label><input type="checkbox" id="owuCaps" /> Sync Capabilities</label>
+              <label><input type="checkbox" id="owuClearKey" /> Clear Stored Key</label>
+            </div>
             <div class="row"><input id="owuUrl" placeholder="http://open-webui:8080" style="width:100%" /></div>
             <div class="row"><input id="owuKey" type="password" placeholder="OWU API Key (leave blank to keep stored)" style="width:100%" /></div>
             <div class="row">
@@ -104,9 +108,9 @@
             <h2>Telemetry &amp; Flush Settings</h2>
             <div class="row">
               <label><input type="checkbox" id="setCapture" /> Global Capture Bodies</label>
-              <label class="muted">Flush (min):</label><input id="setFlush" type="number" value="720" style="width:85px" />
-              <label class="muted">Archive (days):</label><input id="setArchive" type="number" value="30" style="width:75px" />
-              <label class="muted">Poll (sec):</label><input id="setPoll" type="number" value="30" style="width:75px" />
+              <label class="muted">Flush (min):</label><input id="setFlush" type="number" min="1" max="43200" value="720" style="width:85px" />
+              <label class="muted">Archive (days):</label><input id="setArchive" type="number" min="1" max="3650" value="30" style="width:75px" />
+              <label class="muted">Poll (sec):</label><input id="setPoll" type="number" min="5" max="86400" value="30" style="width:75px" />
               <button class="btn" id="btnSaveSettings">Save</button>
             </div>
           </div>
@@ -124,8 +128,9 @@
 
       <section id="tab-backends" class="hidden">
         <div class="card">
-          <h2>Add / Update Backend (matches existing by Name)</h2>
+          <h2>Add / Update Backend</h2>
           <div class="row">
+            <input type="hidden" id="bId" />
             <input id="bName" placeholder="Name (e.g. basalt-5090)" />
             <select id="bKind">
               <option value="llamacpp">llamacpp</option><option value="basalt">basalt</option>
@@ -137,13 +142,15 @@
             <input id="bUrl" placeholder="http://10.57.1.50:8080" style="flex:1; min-width:220px" />
             <input id="bKey" type="password" placeholder="API Key (blank keeps existing)" />
             <input id="bVoices" placeholder="Manual voices (comma-sep)" />
+            <label><input type="checkbox" id="bClearKey" /> Clear Key</label>
             <label><input type="checkbox" id="bEnabled" checked /> Enabled</label>
             <button class="btn" id="btnAddBackend">Save Backend</button>
+            <button class="btn sec" id="btnResetBackend">New</button>
           </div>
         </div>
         <div class="card">
           <h2>Configured Backends</h2>
-          <table><thead><tr><th>Name</th><th>Kind</th><th>URL</th><th>Status</th><th>ID</th><th></th></tr></thead>
+          <table><thead><tr><th>Name</th><th>Kind</th><th>URL</th><th>Enabled</th><th>Status</th><th>ID</th><th></th></tr></thead>
             <tbody id="backendsTbody"></tbody></table>
         </div>
         <div class="grid2">
@@ -164,6 +171,7 @@
         <div class="card">
           <h2>Add / Update Model Alias</h2>
           <div class="row">
+            <input type="hidden" id="aId" />
             <input id="aName" placeholder="Alias (e.g. flash-next)" />
             <input id="aBackend" placeholder="Backend ID" />
             <input id="aUpstream" placeholder="Upstream model ID" />
@@ -181,21 +189,24 @@
             <input id="aSupParams" value="temperature,top_p,max_tokens,stop,seed,tools,tool_choice" placeholder="Supported params" style="flex:1" />
             <input id="aParams" value="{}" placeholder='Default params JSON' style="flex:1" />
             <button class="btn" id="btnAddAlias">Save Alias</button>
+            <button class="btn sec" id="btnResetAlias">New</button>
           </div>
-          <table><thead><tr><th>Alias</th><th>Upstream</th><th>Modality</th><th>Context</th><th>Defaults</th><th></th></tr></thead>
+          <table><thead><tr><th>Alias</th><th>Upstream</th><th>Modality</th><th>Enabled</th><th>Context</th><th>Defaults</th><th></th></tr></thead>
             <tbody id="aliasesTbody"></tbody></table>
         </div>
         <div class="card">
           <h2>Add / Update TTS Voice Alias</h2>
           <div class="row">
+            <input type="hidden" id="vId" />
             <input id="vAlias" placeholder="Custom voice (e.g. narrator)" />
             <input id="vBackend" placeholder="TTS Backend ID" />
             <input id="vUpstream" placeholder="Upstream voice (e.g. af_sky+af_bella)" style="flex:1" />
             <input id="vModel" placeholder="Upstream model (optional)" />
             <label><input type="checkbox" id="vEnabled" checked /> Enabled</label>
             <button class="btn" id="btnAddVoice">Save Voice Alias</button>
+            <button class="btn sec" id="btnResetVoice">New</button>
           </div>
-          <table><thead><tr><th>Alias</th><th>Upstream Voice</th><th>Upstream Model</th><th>Backend ID</th><th></th></tr></thead>
+          <table><thead><tr><th>Alias</th><th>Upstream Voice</th><th>Upstream Model</th><th>Enabled</th><th>Backend ID</th><th></th></tr></thead>
             <tbody id="voicesTbody"></tbody></table>
         </div>
       </section>
@@ -204,19 +215,23 @@
         <div class="card">
           <h2>Add / Update Client Profile (preserves existing keys &amp; exposures)</h2>
           <div class="row">
+            <input type="hidden" id="cId" />
             <input id="cName" placeholder="Client name (e.g. owu)" />
+            <input id="cDesc" placeholder="Description (optional)" style="flex:1; min-width:160px" />
             <label><input type="checkbox" id="cAllowAll" checked /> Allow All Models</label>
             <label><input type="checkbox" id="cCapture" /> Capture Bodies</label>
             <label><input type="checkbox" id="cEnabled" checked /> Enabled</label>
             <input id="cDefaults" value="{}" placeholder='Default params JSON' style="flex:1" />
             <button class="btn" id="btnAddClient">Save Client</button>
+            <button class="btn sec" id="btnResetClient">New</button>
           </div>
-          <table><thead><tr><th>Name</th><th>ID</th><th>Allow All</th><th>Capture</th><th>Defaults</th><th></th></tr></thead>
+          <table><thead><tr><th>Name</th><th>Description</th><th>ID</th><th>Enabled</th><th>Allow All</th><th>Capture</th><th>Defaults</th><th></th></tr></thead>
             <tbody id="clientsTbody"></tbody></table>
         </div>
         <div class="card">
           <h2>Per-Client Model Exposure &amp; Metadata Enrichment</h2>
           <div class="row">
+            <input type="hidden" id="eId" />
             <input id="eClient" placeholder="Client ID" />
             <input id="eModel" placeholder="Exposed Model/Alias Name" />
             <input id="eBackend" placeholder="Backend ID (optional)" />
@@ -227,11 +242,12 @@
             <input id="eInMod" value="text,image" placeholder="Inputs" style="width:120px" />
             <input id="eOutMod" value="text" placeholder="Outputs" style="width:100px" />
             <input id="eSupParams" value="temperature,top_p,max_tokens,stop,seed,tools,tool_choice" placeholder="Supported parameters" style="flex:1" />
-            <input id="eOverrides" value="{}" placeholder='Param overrides JSON' style="flex:1" />
+            <input id="eOverrides" value="{}" placeholder='Param overrides JSON (!key forces)' style="flex:1" />
             <label><input type="checkbox" id="eEnabled" checked /> Enabled</label>
             <button class="btn" id="btnAddExposure">Save Exposure</button>
+            <button class="btn sec" id="btnResetExposure">New</button>
           </div>
-          <table><thead><tr><th>Client ID</th><th>Model</th><th>In / Out</th><th>n_ctx</th><th>Overrides</th><th></th></tr></thead>
+          <table><thead><tr><th>Client ID</th><th>Model</th><th>Enabled</th><th>In / Out</th><th>n_ctx</th><th>Overrides</th><th></th></tr></thead>
             <tbody id="exposuresTbody"></tbody></table>
         </div>
       </section>
@@ -297,6 +313,7 @@
 <script>
 let sse = null;
 const MAX_LIVE_ITEMS = 100;
+const cache = { backends: [], aliases: [], voices: [], clients: [], exposures: [] };
 
 function toast(msg, ok = true) {
   const el = document.getElementById('toast');
@@ -332,6 +349,7 @@ function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 const csv = id => document.getElementById(id).value.split(',').map(s => s.trim()).filter(Boolean);
+const enPill = v => `<span class="pill ${v ? 'ok' : 'err'}">${v ? 'ON' : 'OFF'}</span>`;
 
 async function checkAuth() {
   try {
@@ -339,8 +357,10 @@ async function checkAuth() {
     document.getElementById('loginView').style.display = 'none';
     document.getElementById('appView').classList.remove('hidden');
     document.getElementById('actorLabel').textContent = me.actor;
+    if (me.username) document.getElementById('pwUser').value = me.username;
     await refreshAll();
   } catch {
+    stopInspector();
     document.getElementById('appView').classList.add('hidden');
     document.getElementById('loginView').style.display = 'block';
   }
@@ -377,12 +397,102 @@ document.body.addEventListener('click', (ev) => {
   const act = btn.dataset.action;
   const id = btn.dataset.id;
   if (act === 'del-backend') runSafe(async () => { await api('/api/admin/backends/' + encodeURIComponent(id), { method:'DELETE' }); await refreshAll(); }, 'Backend deleted');
-  else if (act === 'del-alias') runSafe(async () => { await api('/api/admin/aliases/' + encodeURIComponent(id), { method:'DELETE' }); await refreshAll(); }, 'Alias deleted');
-  else if (act === 'del-voice') runSafe(async () => { await api('/api/admin/voice-aliases/' + encodeURIComponent(id), { method:'DELETE' }); await refreshAll(); }, 'Voice alias deleted');
-  else if (act === 'del-client') runSafe(async () => { await api('/api/admin/clients/' + encodeURIComponent(id), { method:'DELETE' }); await refreshAll(); }, 'Client deleted');
-  else if (act === 'del-exposure') runSafe(async () => { await api('/api/admin/exposures/' + encodeURIComponent(id), { method:'DELETE' }); await refreshAll(); }, 'Exposure deleted');
-  else if (act === 'revoke-key') runSafe(async () => { await api('/api/admin/keys/' + encodeURIComponent(id), { method:'DELETE' }); await refreshAll(); }, 'Key revoked');
+  else if (act === 'edit-backend') {
+    const b = cache.backends.find(x => x.id === id);
+    if (!b) return;
+    document.getElementById('bId').value = b.id;
+    document.getElementById('bName').value = b.name;
+    document.getElementById('bKind').value = b.kind;
+    document.getElementById('bUrl').value = b.base_url;
+    document.getElementById('bKey').value = '';
+    document.getElementById('bClearKey').checked = false;
+    document.getElementById('bVoices').value = (b.manual_voices || []).join(',');
+    document.getElementById('bEnabled').checked = !!b.enabled;
+    toast('Loaded backend "' + b.name + '" for editing', true);
+  } else if (act === 'del-alias') runSafe(async () => { await api('/api/admin/aliases/' + encodeURIComponent(id), { method:'DELETE' }); await refreshAll(); }, 'Alias deleted');
+  else if (act === 'edit-alias') {
+    const a = cache.aliases.find(x => x.id === id);
+    if (!a) return;
+    document.getElementById('aId').value = a.id;
+    document.getElementById('aName').value = a.alias_name;
+    document.getElementById('aBackend').value = a.backend_id;
+    document.getElementById('aUpstream').value = a.upstream_model;
+    document.getElementById('aModality').value = a.modality;
+    document.getElementById('aCtx').value = a.context_override ?? '';
+    document.getElementById('aInMod').value = (a.input_modalities || []).join(',');
+    document.getElementById('aOutMod').value = (a.output_modalities || []).join(',');
+    document.getElementById('aSupParams').value = (a.supported_parameters || []).join(',');
+    document.getElementById('aParams').value = JSON.stringify(a.default_params || {});
+    document.getElementById('aEnabled').checked = !!a.enabled;
+    toast('Loaded alias "' + a.alias_name + '" for editing', true);
+  } else if (act === 'del-voice') runSafe(async () => { await api('/api/admin/voice-aliases/' + encodeURIComponent(id), { method:'DELETE' }); await refreshAll(); }, 'Voice alias deleted');
+  else if (act === 'edit-voice') {
+    const v = cache.voices.find(x => x.id === id);
+    if (!v) return;
+    document.getElementById('vId').value = v.id;
+    document.getElementById('vAlias').value = v.alias_name;
+    document.getElementById('vBackend').value = v.backend_id;
+    document.getElementById('vUpstream').value = v.upstream_voice;
+    document.getElementById('vModel').value = v.upstream_model || '';
+    document.getElementById('vEnabled').checked = !!v.enabled;
+    toast('Loaded voice alias "' + v.alias_name + '" for editing', true);
+  } else if (act === 'del-client') runSafe(async () => { await api('/api/admin/clients/' + encodeURIComponent(id), { method:'DELETE' }); await refreshAll(); }, 'Client deleted');
+  else if (act === 'edit-client') {
+    const c = cache.clients.find(x => x.id === id);
+    if (!c) return;
+    document.getElementById('cId').value = c.id;
+    document.getElementById('cName').value = c.name;
+    document.getElementById('cDesc').value = c.description || '';
+    document.getElementById('cAllowAll').checked = !!c.allow_all_models;
+    document.getElementById('cCapture').checked = !!c.capture_bodies;
+    document.getElementById('cEnabled').checked = !!c.enabled;
+    document.getElementById('cDefaults').value = JSON.stringify(c.default_params || {});
+    toast('Loaded client "' + c.name + '" for editing', true);
+  } else if (act === 'del-exposure') runSafe(async () => { await api('/api/admin/exposures/' + encodeURIComponent(id), { method:'DELETE' }); await refreshAll(); }, 'Exposure deleted');
+  else if (act === 'edit-exposure') {
+    const e = cache.exposures.find(x => x.id === id);
+    if (!e) return;
+    document.getElementById('eId').value = e.id;
+    document.getElementById('eClient').value = e.client_id;
+    document.getElementById('eModel').value = e.model_name;
+    document.getElementById('eBackend').value = e.backend_id || '';
+    document.getElementById('eUpstream').value = e.upstream_model || '';
+    document.getElementById('eCtx').value = e.context_override ?? '';
+    document.getElementById('eInMod').value = (e.input_modalities || []).join(',');
+    document.getElementById('eOutMod').value = (e.output_modalities || []).join(',');
+    document.getElementById('eSupParams').value = (e.supported_parameters || []).join(',');
+    document.getElementById('eOverrides').value = JSON.stringify(e.param_overrides || {});
+    document.getElementById('eEnabled').checked = !!e.enabled;
+    toast('Loaded exposure "' + e.model_name + '" for editing', true);
+  } else if (act === 'revoke-key') runSafe(async () => { await api('/api/admin/keys/' + encodeURIComponent(id), { method:'DELETE' }); await refreshAll(); }, 'Key revoked');
   else if (act === 'view-body') runSafe(async () => { await viewBody(id); });
+});
+
+document.getElementById('btnResetBackend').addEventListener('click', () => {
+  ['bId','bName','bUrl','bKey','bVoices'].forEach(i => document.getElementById(i).value = '');
+  document.getElementById('bClearKey').checked = false;
+  document.getElementById('bEnabled').checked = true;
+});
+document.getElementById('btnResetAlias').addEventListener('click', () => {
+  ['aId','aName','aBackend','aUpstream','aCtx'].forEach(i => document.getElementById(i).value = '');
+  document.getElementById('aParams').value = '{}';
+  document.getElementById('aEnabled').checked = true;
+});
+document.getElementById('btnResetVoice').addEventListener('click', () => {
+  ['vId','vAlias','vBackend','vUpstream','vModel'].forEach(i => document.getElementById(i).value = '');
+  document.getElementById('vEnabled').checked = true;
+});
+document.getElementById('btnResetClient').addEventListener('click', () => {
+  ['cId','cName','cDesc'].forEach(i => document.getElementById(i).value = '');
+  document.getElementById('cDefaults').value = '{}';
+  document.getElementById('cAllowAll').checked = true;
+  document.getElementById('cCapture').checked = false;
+  document.getElementById('cEnabled').checked = true;
+});
+document.getElementById('btnResetExposure').addEventListener('click', () => {
+  ['eId','eClient','eModel','eBackend','eUpstream','eCtx'].forEach(i => document.getElementById(i).value = '');
+  document.getElementById('eOverrides').value = '{}';
+  document.getElementById('eEnabled').checked = true;
 });
 
 async function refreshAll() {
@@ -390,9 +500,16 @@ async function refreshAll() {
     api('/api/admin/status'), api('/api/admin/backends'), api('/api/admin/aliases'),
     api('/api/admin/voice-aliases'), api('/api/admin/clients'), api('/api/admin/keys')
   ]);
+  cache.backends = bk.backends || [];
+  cache.aliases = al.aliases || [];
+  cache.voices = va.voice_aliases || [];
+  cache.clients = cl.clients || [];
+  cache.exposures = cl.exposures || [];
+
   document.getElementById('statusPre').textContent = JSON.stringify(st, null, 2);
   document.getElementById('owuEnabled').checked = !!st.owu.enabled;
   document.getElementById('owuCaps').checked = !!st.owu.sync_capabilities;
+  document.getElementById('owuClearKey').checked = false;
   document.getElementById('owuUrl').value = st.owu.base_url || '';
   document.getElementById('owuKey').value = '';
   document.getElementById('owuKey').placeholder = st.owu.has_api_key ? 'Stored (leave blank to keep)' : 'OWU API Key (sk-...)';
@@ -404,14 +521,16 @@ async function refreshAll() {
   document.getElementById('setArchive').value = st.settings.archive_after_days;
   document.getElementById('setPoll').value = st.settings.poll_interval_seconds;
 
-  document.getElementById('backendsTbody').innerHTML = bk.backends.map(b => `<tr>
+  document.getElementById('backendsTbody').innerHTML = cache.backends.map(b => `<tr>
     <td><strong>${esc(b.name)}</strong></td><td><span class="pill info">${esc(b.kind)}</span></td>
     <td class="mono">${esc(b.base_url)}</td>
+    <td>${enPill(b.enabled)}</td>
     <td><span class="pill ${b.healthy ? 'ok' : 'err'}">${b.healthy ? 'UP' : 'DOWN'}</span> <span class="muted">${esc(b.last_error || '')}</span></td>
     <td class="mono">${esc(b.id)}</td>
-    <td><button class="btn danger" data-action="del-backend" data-id="${esc(b.id)}">Delete</button></td></tr>`).join('');
+    <td><button class="btn sec sm" data-action="edit-backend" data-id="${esc(b.id)}">Edit</button>
+        <button class="btn danger sm" data-action="del-backend" data-id="${esc(b.id)}">Delete</button></td></tr>`).join('');
 
-  document.getElementById('discModelsTbody').innerHTML = bk.discovered_models.map(m => `<tr>
+  document.getElementById('discModelsTbody').innerHTML = (bk.discovered_models || []).map(m => `<tr>
     <td class="mono">${esc(m.upstream_id)}</td><td>${esc(m.modality)}</td>
     <td class="mono">${m.context_length ?? '-'}</td><td class="mono">${esc(m.backend_id)}</td></tr>`).join('');
 
@@ -419,42 +538,62 @@ async function refreshAll() {
     <td class="mono">${esc(v.upstream_voice)}</td><td class="mono">${esc(v.backend_id)}</td>
     <td class="muted">${esc(v.updated_at)}</td></tr>`).join('');
 
-  document.getElementById('aliasesTbody').innerHTML = al.aliases.map(a => `<tr>
+  document.getElementById('aliasesTbody').innerHTML = cache.aliases.map(a => `<tr>
     <td class="mono"><strong>${esc(a.alias_name)}</strong></td>
     <td class="mono">${esc(a.upstream_model)}</td><td>${esc(a.modality)}</td>
+    <td>${enPill(a.enabled)}</td>
     <td class="mono">${a.context_override ?? 'auto'}</td>
     <td class="mono">${esc(JSON.stringify(a.default_params))}</td>
-    <td><button class="btn danger" data-action="del-alias" data-id="${esc(a.id)}">Delete</button></td></tr>`).join('');
+    <td><button class="btn sec sm" data-action="edit-alias" data-id="${esc(a.id)}">Edit</button>
+        <button class="btn danger sm" data-action="del-alias" data-id="${esc(a.id)}">Delete</button></td></tr>`).join('');
 
-  document.getElementById('voicesTbody').innerHTML = va.voice_aliases.map(v => `<tr>
+  document.getElementById('voicesTbody').innerHTML = cache.voices.map(v => `<tr>
     <td class="mono"><strong>${esc(v.alias_name)}</strong></td>
     <td class="mono">${esc(v.upstream_voice)}</td><td class="mono">${esc(v.upstream_model || '-')}</td>
+    <td>${enPill(v.enabled)}</td>
     <td class="mono">${esc(v.backend_id)}</td>
-    <td><button class="btn danger" data-action="del-voice" data-id="${esc(v.id)}">Delete</button></td></tr>`).join('');
+    <td><button class="btn sec sm" data-action="edit-voice" data-id="${esc(v.id)}">Edit</button>
+        <button class="btn danger sm" data-action="del-voice" data-id="${esc(v.id)}">Delete</button></td></tr>`).join('');
 
-  document.getElementById('clientsTbody').innerHTML = cl.clients.map(c => `<tr>
-    <td><strong>${esc(c.name)}</strong></td><td class="mono">${esc(c.id)}</td>
+  document.getElementById('clientsTbody').innerHTML = cache.clients.map(c => `<tr>
+    <td><strong>${esc(c.name)}</strong></td><td class="muted">${esc(c.description || '-')}</td>
+    <td class="mono">${esc(c.id)}</td><td>${enPill(c.enabled)}</td>
     <td>${c.allow_all_models}</td><td>${c.capture_bodies}</td>
     <td class="mono">${esc(JSON.stringify(c.default_params))}</td>
-    <td><button class="btn danger" data-action="del-client" data-id="${esc(c.id)}">Delete</button></td></tr>`).join('');
+    <td><button class="btn sec sm" data-action="edit-client" data-id="${esc(c.id)}">Edit</button>
+        <button class="btn danger sm" data-action="del-client" data-id="${esc(c.id)}">Delete</button></td></tr>`).join('');
 
-  document.getElementById('exposuresTbody').innerHTML = cl.exposures.map(e => `<tr>
+  document.getElementById('exposuresTbody').innerHTML = cache.exposures.map(e => `<tr>
     <td class="mono">${esc(e.client_id)}</td><td class="mono"><strong>${esc(e.model_name)}</strong></td>
+    <td>${enPill(e.enabled)}</td>
     <td class="mono">${esc(e.input_modalities.join(','))} / ${esc(e.output_modalities.join(','))}</td>
     <td class="mono">${e.context_override ?? 'auto'}</td>
     <td class="mono">${esc(JSON.stringify(e.param_overrides))}</td>
-    <td><button class="btn danger" data-action="del-exposure" data-id="${esc(e.id)}">Delete</button></td></tr>`).join('');
+    <td><button class="btn sec sm" data-action="edit-exposure" data-id="${esc(e.id)}">Edit</button>
+        <button class="btn danger sm" data-action="del-exposure" data-id="${esc(e.id)}">Delete</button></td></tr>`).join('');
 
-  document.getElementById('keysTbody').innerHTML = ks.keys.map(k => `<tr>
+  document.getElementById('keysTbody').innerHTML = (ks.keys || []).map(k => `<tr>
     <td>${esc(k.name)}</td><td><span class="pill info">${esc(k.role)}</span></td>
     <td class="mono">${esc(k.key_prefix)}...</td><td class="mono">${esc(k.client_id || '-')}</td>
     <td class="muted">${esc(k.last_used_at || 'never')}</td>
-    <td><button class="btn danger" data-action="revoke-key" data-id="${esc(k.id)}">Revoke</button></td></tr>`).join('');
+    <td><button class="btn danger sm" data-action="revoke-key" data-id="${esc(k.id)}">Revoke</button></td></tr>`).join('');
 }
 
-document.getElementById('btnLogout').addEventListener('click', () => runSafe(async () => { await api('/api/auth/logout', { method:'POST' }); await checkAuth(); }));
-document.getElementById('btnPoll').addEventListener('click', () => runSafe(async () => { await api('/api/admin/poll', { method:'POST' }); await refreshAll(); }, 'Polled all backends'));
-document.getElementById('btnFlush').addEventListener('click', () => runSafe(async () => { const r = await api('/api/admin/flush', { method:'POST' }); toast('Flushed ' + r.flushed_requests + ' reqs, archived ' + r.archived_files + ' files', true); }));
+document.getElementById('btnLogout').addEventListener('click', () => runSafe(async () => {
+  stopInspector();
+  await api('/api/auth/logout', { method:'POST' });
+  await checkAuth();
+}));
+document.getElementById('btnPoll').addEventListener('click', () => runSafe(async () => {
+  const r = await api('/api/admin/poll', { method:'POST' });
+  await refreshAll();
+  if (r.owu_sync_error) toast('Polled backends, but OWU sync failed: ' + r.owu_sync_error, false);
+  else toast('Polled all backends', true);
+}));
+document.getElementById('btnFlush').addEventListener('click', () => runSafe(async () => {
+  const r = await api('/api/admin/flush', { method:'POST' });
+  toast('Flushed ' + r.flushed_requests + ' reqs, archived ' + r.archived_files + ' files', true);
+}));
 
 document.getElementById('btnSaveOwu').addEventListener('click', () => runSafe(async () => {
   await api('/api/admin/owu', { method:'POST', body: JSON.stringify({
@@ -462,6 +601,7 @@ document.getElementById('btnSaveOwu').addEventListener('click', () => runSafe(as
     sync_capabilities: document.getElementById('owuCaps').checked,
     base_url: document.getElementById('owuUrl').value,
     api_key: document.getElementById('owuKey').value,
+    clear_api_key: document.getElementById('owuClearKey').checked,
     compact_ratio: parseFloat(document.getElementById('owuRatio').value) || 1.0,
     client_id: document.getElementById('owuClient').value.trim() || null
   })});
@@ -498,48 +638,59 @@ document.getElementById('btnChangePw').addEventListener('click', () => runSafe(a
 
 document.getElementById('btnAddBackend').addEventListener('click', () => runSafe(async () => {
   await api('/api/admin/backends', { method:'POST', body: JSON.stringify({
+    id: document.getElementById('bId').value || null,
     name: document.getElementById('bName').value, kind: document.getElementById('bKind').value,
     base_url: document.getElementById('bUrl').value, api_key: document.getElementById('bKey').value || null,
+    clear_api_key: document.getElementById('bClearKey').checked,
     enabled: document.getElementById('bEnabled').checked, manual_voices: csv('bVoices')
   })});
+  document.getElementById('bId').value = '';
+  document.getElementById('bClearKey').checked = false;
   await refreshAll();
 }, 'Saved backend'));
 
 document.getElementById('btnAddAlias').addEventListener('click', () => runSafe(async () => {
   await api('/api/admin/aliases', { method:'POST', body: JSON.stringify({
-    id: '', alias_name: document.getElementById('aName').value, backend_id: document.getElementById('aBackend').value,
-    upstream_model: document.getElementById('aUpstream').value, modality: document.getElementById('aModality').value,
+    id: document.getElementById('aId').value || '', alias_name: document.getElementById('aName').value,
+    backend_id: document.getElementById('aBackend').value, upstream_model: document.getElementById('aUpstream').value,
+    modality: document.getElementById('aModality').value,
     default_params: JSON.parse(document.getElementById('aParams').value || '{}'),
     input_modalities: csv('aInMod'), output_modalities: csv('aOutMod'),
     supported_parameters: csv('aSupParams'),
     context_override: document.getElementById('aCtx').value ? parseInt(document.getElementById('aCtx').value, 10) : null,
     enabled: document.getElementById('aEnabled').checked
   })});
+  document.getElementById('aId').value = '';
   await refreshAll();
 }, 'Saved model alias'));
 
 document.getElementById('btnAddVoice').addEventListener('click', () => runSafe(async () => {
   await api('/api/admin/voice-aliases', { method:'POST', body: JSON.stringify({
-    id: '', alias_name: document.getElementById('vAlias').value, backend_id: document.getElementById('vBackend').value,
-    upstream_voice: document.getElementById('vUpstream').value, upstream_model: document.getElementById('vModel').value || null,
-    enabled: document.getElementById('vEnabled').checked
+    id: document.getElementById('vId').value || '', alias_name: document.getElementById('vAlias').value,
+    backend_id: document.getElementById('vBackend').value, upstream_voice: document.getElementById('vUpstream').value,
+    upstream_model: document.getElementById('vModel').value || null, enabled: document.getElementById('vEnabled').checked
   })});
+  document.getElementById('vId').value = '';
   await refreshAll();
 }, 'Saved voice alias'));
 
 document.getElementById('btnAddClient').addEventListener('click', () => runSafe(async () => {
+  const desc = document.getElementById('cDesc').value.trim();
   await api('/api/admin/clients', { method:'POST', body: JSON.stringify({
-    id: '', name: document.getElementById('cName').value, description: null,
+    id: document.getElementById('cId').value || '', name: document.getElementById('cName').value,
+    description: desc || null,
     allow_all_models: document.getElementById('cAllowAll').checked, capture_bodies: document.getElementById('cCapture').checked,
     default_params: JSON.parse(document.getElementById('cDefaults').value || '{}'),
     enabled: document.getElementById('cEnabled').checked, created_at: ''
   })});
+  document.getElementById('cId').value = '';
   await refreshAll();
 }, 'Saved client profile'));
 
 document.getElementById('btnAddExposure').addEventListener('click', () => runSafe(async () => {
   await api('/api/admin/exposures', { method:'POST', body: JSON.stringify({
-    id: '', client_id: document.getElementById('eClient').value, model_name: document.getElementById('eModel').value,
+    id: document.getElementById('eId').value || '', client_id: document.getElementById('eClient').value,
+    model_name: document.getElementById('eModel').value,
     backend_id: document.getElementById('eBackend').value.trim() || null,
     upstream_model: document.getElementById('eUpstream').value.trim() || null,
     input_modalities: csv('eInMod'), output_modalities: csv('eOutMod'),
@@ -548,6 +699,7 @@ document.getElementById('btnAddExposure').addEventListener('click', () => runSaf
     param_overrides: JSON.parse(document.getElementById('eOverrides').value || '{}'),
     enabled: document.getElementById('eEnabled').checked
   })});
+  document.getElementById('eId').value = '';
   await refreshAll();
 }, 'Saved client exposure'));
 
@@ -571,7 +723,7 @@ async function loadLogs() {
     <td><span class="pill ${x.status < 400 ? 'ok' : 'err'}">${x.status}</span></td>
     <td class="mono">${x.ttft_ms ?? '-'}ms / ${x.total_ms}ms</td>
     <td class="mono">${x.prompt_tokens ?? '-'} / ${x.completion_tokens ?? '-'}</td>
-    <td>${x.has_body ? `<button class="btn sec" data-action="view-body" data-id="${esc(x.request_id)}">Inspect</button>` : '-'}</td></tr>`).join('');
+    <td>${x.has_body ? `<button class="btn sec sm" data-action="view-body" data-id="${esc(x.request_id)}">Inspect</button>` : '-'}</td></tr>`).join('');
   document.getElementById('auditLogsTbody').innerHTML = r.audits.map(a => `<tr>
     <td class="muted">${esc(a.ts)}</td><td><span class="pill info">${esc(a.category)}</span></td>
     <td class="mono">${esc(a.actor)}</td><td>${esc(a.message)}</td></tr>`).join('');
@@ -588,12 +740,16 @@ async function viewBody(rid) {
 document.getElementById('btnInspStart').addEventListener('click', () => {
   stopInspector();
   sse = new EventSource('/api/admin/inspector/stream');
-  document.getElementById('inspStatus').textContent = 'Connected — waiting for captured requests...';
+  document.getElementById('inspStatus').textContent = 'Connecting...';
+  sse.onopen = () => {
+    document.getElementById('inspStatus').textContent = 'Connected — waiting for captured requests...';
+  };
   sse.onerror = () => {
     document.getElementById('inspStatus').textContent = 'Stream disconnected / reconnecting...';
   };
   sse.addEventListener('capture', ev => {
-    const c = JSON.parse(ev.data);
+    let c;
+    try { c = JSON.parse(ev.data); } catch { return; }
     const list = document.getElementById('liveList');
     const el = document.createElement('div');
     el.className = 'card';

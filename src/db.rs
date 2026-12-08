@@ -9,6 +9,38 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_text_modality() -> String {
+    "text".to_string()
+}
+
+fn default_json_object() -> Value {
+    json!({})
+}
+
+fn default_input_modalities() -> Vec<String> {
+    vec!["text".to_string(), "image".to_string()]
+}
+
+fn default_output_modalities() -> Vec<String> {
+    vec!["text".to_string()]
+}
+
+fn default_supported_parameters() -> Vec<String> {
+    vec![
+        "temperature".to_string(),
+        "top_p".to_string(),
+        "max_tokens".to_string(),
+        "stop".to_string(),
+        "seed".to_string(),
+        "tools".to_string(),
+        "tool_choice".to_string(),
+    ]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Backend {
     pub id: String,
@@ -47,53 +79,80 @@ pub struct DiscoveredVoice {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelAlias {
+    #[serde(default)]
     pub id: String,
     pub alias_name: String,
     pub backend_id: String,
     pub upstream_model: String,
+    #[serde(default = "default_text_modality")]
     pub modality: String,
+    #[serde(default = "default_json_object")]
     pub default_params: Value,
+    #[serde(default = "default_input_modalities")]
     pub input_modalities: Vec<String>,
+    #[serde(default = "default_output_modalities")]
     pub output_modalities: Vec<String>,
+    #[serde(default = "default_supported_parameters")]
     pub supported_parameters: Vec<String>,
+    #[serde(default)]
     pub context_override: Option<i64>,
+    #[serde(default = "default_true")]
     pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VoiceAlias {
+    #[serde(default)]
     pub id: String,
     pub alias_name: String,
     pub backend_id: String,
+    #[serde(default)]
     pub upstream_model: Option<String>,
     pub upstream_voice: String,
+    #[serde(default = "default_true")]
     pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientProfile {
+    #[serde(default)]
     pub id: String,
     pub name: String,
+    #[serde(default)]
     pub description: Option<String>,
+    #[serde(default = "default_true")]
     pub allow_all_models: bool,
+    #[serde(default)]
     pub capture_bodies: bool,
+    #[serde(default = "default_json_object")]
     pub default_params: Value,
+    #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
     pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientModelExposure {
+    #[serde(default)]
     pub id: String,
     pub client_id: String,
     pub model_name: String,
+    #[serde(default)]
     pub backend_id: Option<String>,
+    #[serde(default)]
     pub upstream_model: Option<String>,
+    #[serde(default = "default_input_modalities")]
     pub input_modalities: Vec<String>,
+    #[serde(default = "default_output_modalities")]
     pub output_modalities: Vec<String>,
+    #[serde(default = "default_supported_parameters")]
     pub supported_parameters: Vec<String>,
+    #[serde(default)]
     pub context_override: Option<i64>,
+    #[serde(default = "default_json_object")]
     pub param_overrides: Value,
+    #[serde(default = "default_true")]
     pub enabled: bool,
 }
 
@@ -119,6 +178,8 @@ pub struct OwuConfig {
     pub api_key: String,
     #[serde(default)]
     pub has_api_key: bool,
+    #[serde(skip_serializing, default)]
+    pub clear_api_key: bool,
     pub client_id: Option<String>,
     pub compact_ratio: f64,
     pub sync_capabilities: bool,
@@ -134,7 +195,8 @@ pub struct DynamicSettings {
     pub poll_interval_seconds: u64,
 }
 
-/// Lock-free in-memory snapshot for the inference hot path (zero SQLite queries per /v1/* request).
+/// Lock-free, pre-indexed in-memory snapshot for the inference hot path
+/// (zero SQLite queries and zero per-request HashMap allocations per /v1/* request).
 #[derive(Debug, Clone)]
 pub struct ConfigSnapshot {
     pub session_secret: String,
@@ -147,6 +209,13 @@ pub struct ConfigSnapshot {
     pub clients: Vec<ClientProfile>,
     pub exposures: Vec<ClientModelExposure>,
     pub api_keys_by_hash: HashMap<String, ApiKeyRecord>,
+    // Pre-indexed O(1) lookup tables
+    pub backends_by_id: HashMap<String, usize>,
+    pub clients_by_id: HashMap<String, usize>,
+    pub model_aliases_by_name: HashMap<String, usize>,
+    pub voice_aliases_by_name: HashMap<String, usize>,
+    pub exposures_by_client_model: HashMap<(String, String), usize>,
+    pub discovered_by_upstream: HashMap<String, Vec<usize>>,
 }
 
 #[derive(Clone)]
@@ -268,6 +337,13 @@ impl ConfigDb {
                 created_at TEXT NOT NULL,
                 last_used_at TEXT
             );
+
+            CREATE TABLE IF NOT EXISTS video_jobs (
+                job_id TEXT PRIMARY KEY,
+                backend_id TEXT NOT NULL,
+                client_id TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
             ",
         )
         .map_err(|e| format!("init config schema: {e}"))?;
@@ -288,6 +364,12 @@ impl ConfigDb {
             clients: vec![],
             exposures: vec![],
             api_keys_by_hash: HashMap::new(),
+            backends_by_id: HashMap::new(),
+            clients_by_id: HashMap::new(),
+            model_aliases_by_name: HashMap::new(),
+            voice_aliases_by_name: HashMap::new(),
+            exposures_by_client_model: HashMap::new(),
+            discovered_by_upstream: HashMap::new(),
         };
 
         let db = Self {
@@ -333,11 +415,51 @@ impl ConfigDb {
         let clients = Self::read_clients_locked(conn)?;
         let exposures = Self::read_exposures_locked(conn, None)?;
         let keys = Self::read_api_keys_locked(conn)?;
+
         let mut api_keys_by_hash = HashMap::with_capacity(keys.len());
         for k in keys {
             if k.enabled {
                 api_keys_by_hash.insert(k.key_hash.clone(), k);
             }
+        }
+
+        let mut backends_by_id = HashMap::with_capacity(backends.len());
+        for (i, b) in backends.iter().enumerate() {
+            backends_by_id.insert(b.id.clone(), i);
+        }
+
+        let mut clients_by_id = HashMap::with_capacity(clients.len());
+        for (i, c) in clients.iter().enumerate() {
+            clients_by_id.insert(c.id.clone(), i);
+        }
+
+        let mut model_aliases_by_name = HashMap::with_capacity(model_aliases.len());
+        for (i, a) in model_aliases.iter().enumerate() {
+            if a.enabled {
+                model_aliases_by_name.insert(a.alias_name.clone(), i);
+            }
+        }
+
+        let mut voice_aliases_by_name = HashMap::with_capacity(voice_aliases.len());
+        for (i, v) in voice_aliases.iter().enumerate() {
+            if v.enabled {
+                voice_aliases_by_name.insert(v.alias_name.clone(), i);
+            }
+        }
+
+        let mut exposures_by_client_model = HashMap::with_capacity(exposures.len());
+        for (i, e) in exposures.iter().enumerate() {
+            if e.enabled {
+                exposures_by_client_model.insert((e.client_id.clone(), e.model_name.clone()), i);
+            }
+        }
+
+        let mut discovered_by_upstream: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, dm) in discovered_models.iter().enumerate() {
+            discovered_by_upstream
+                .entry(dm.upstream_id.clone())
+                .or_default()
+                .push(i);
         }
 
         Ok(ConfigSnapshot {
@@ -351,6 +473,12 @@ impl ConfigDb {
             clients,
             exposures,
             api_keys_by_hash,
+            backends_by_id,
+            clients_by_id,
+            model_aliases_by_name,
+            voice_aliases_by_name,
+            exposures_by_client_model,
+            discovered_by_upstream,
         })
     }
 
@@ -419,6 +547,7 @@ impl ConfigDb {
                     base_url: "http://open-webui:8080".to_string(),
                     api_key: String::new(),
                     has_api_key: false,
+                    clear_api_key: false,
                     client_id: None,
                     compact_ratio: 1.0,
                     sync_capabilities: true,
@@ -509,12 +638,13 @@ impl ConfigDb {
         .flatten()
     }
 
-    /// Updates an existing admin user's password and rotates `session_secret` to invalidate old sessions.
+    /// Atomically updates an existing admin user's password and rotates `session_secret`.
     pub fn update_admin_password(&self, username: &str, new_password: &str) -> Result<(), String> {
         let hash = hash_password(new_password)?;
         {
             let conn = self.lock_conn()?;
-            let n = conn
+            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            let n = tx
                 .execute(
                     "UPDATE admin_users SET password_hash = ?1 WHERE username = ?2",
                     params![hash, username],
@@ -524,11 +654,12 @@ impl ConfigDb {
                 return Err(format!("admin user '{username}' not found"));
             }
             let new_secret = generate_secret_hex(32);
-            conn.execute(
+            tx.execute(
                 "INSERT OR REPLACE INTO kv_settings (key, value) VALUES ('session_secret', ?1)",
                 params![new_secret],
             )
             .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
         }
         self.reload_snapshot()?;
         Ok(())
@@ -584,20 +715,7 @@ impl ConfigDb {
         .map_err(|e| e.to_string())
     }
 
-    pub fn get_owu_config(&self) -> OwuConfig {
-        let Ok(conn) = self.lock_conn() else {
-            return OwuConfig {
-                enabled: false,
-                base_url: "http://open-webui:8080".to_string(),
-                api_key: String::new(),
-                has_api_key: false,
-                client_id: None,
-                compact_ratio: 1.0,
-                sync_capabilities: true,
-                last_sync_at: None,
-                last_sync_status: None,
-            };
-        };
+    fn read_owu_config_locked(conn: &Connection) -> OwuConfig {
         let raw: Option<String> = conn
             .query_row(
                 "SELECT value FROM kv_settings WHERE key = 'owu_config'",
@@ -614,6 +732,7 @@ impl ConfigDb {
                 base_url: "http://open-webui:8080".to_string(),
                 api_key: String::new(),
                 has_api_key: false,
+                clear_api_key: false,
                 client_id: None,
                 compact_ratio: 1.0,
                 sync_capabilities: true,
@@ -621,22 +740,46 @@ impl ConfigDb {
                 last_sync_status: None,
             });
         cfg.has_api_key = !cfg.api_key.is_empty();
+        cfg.clear_api_key = false;
         cfg
     }
 
-    /// Saves OWU config while preserving stored `api_key` if incoming `api_key` is empty,
-    /// and preserving `last_sync_at` / `last_sync_status` when omitted.
+    pub fn get_owu_config(&self) -> OwuConfig {
+        let Ok(conn) = self.lock_conn() else {
+            return OwuConfig {
+                enabled: false,
+                base_url: "http://open-webui:8080".to_string(),
+                api_key: String::new(),
+                has_api_key: false,
+                clear_api_key: false,
+                client_id: None,
+                compact_ratio: 1.0,
+                sync_capabilities: true,
+                last_sync_at: None,
+                last_sync_status: None,
+            };
+        };
+        Self::read_owu_config_locked(&conn)
+    }
+
+    /// Saves OWU config atomically under a single DB lock.
+    /// Preserves stored `api_key` if incoming `api_key` is empty unless `clear_api_key` is true.
     pub fn set_owu_config(&self, incoming: &OwuConfig) -> Result<OwuConfig, String> {
-        let existing = self.get_owu_config();
+        let conn = self.lock_conn()?;
+        let existing = Self::read_owu_config_locked(&conn);
+        let final_key = if incoming.clear_api_key {
+            String::new()
+        } else if incoming.api_key.trim().is_empty() {
+            existing.api_key
+        } else {
+            incoming.api_key.clone()
+        };
         let merged = OwuConfig {
             enabled: incoming.enabled,
             base_url: incoming.base_url.trim_end_matches('/').to_string(),
-            api_key: if incoming.api_key.trim().is_empty() {
-                existing.api_key
-            } else {
-                incoming.api_key.clone()
-            },
-            has_api_key: !incoming.api_key.trim().is_empty() || existing.has_api_key,
+            has_api_key: !final_key.is_empty(),
+            api_key: final_key,
+            clear_api_key: false,
             client_id: incoming.client_id.clone(),
             compact_ratio: incoming.compact_ratio.clamp(0.1, 1.0),
             sync_capabilities: incoming.sync_capabilities,
@@ -646,7 +789,6 @@ impl ConfigDb {
                 .clone()
                 .or(existing.last_sync_status),
         };
-        let conn = self.lock_conn()?;
         conn.execute(
             "INSERT OR REPLACE INTO kv_settings (key, value) VALUES ('owu_config', ?1)",
             params![Self::serialize_owu_storage(&merged)?],
@@ -679,6 +821,33 @@ impl ConfigDb {
                 params![encoded],
             );
         }
+    }
+
+    // ---- Persistent Video Job Ownership ----
+
+    pub fn record_video_job(&self, job_id: &str, backend_id: &str, client_id: &str) {
+        if let Ok(conn) = self.lock_conn() {
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO video_jobs (job_id, backend_id, client_id, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params![job_id, backend_id, client_id, Utc::now().to_rfc3339()],
+            );
+            let _ = conn.execute(
+                "DELETE FROM video_jobs WHERE rowid <= (
+                    SELECT rowid FROM video_jobs ORDER BY rowid DESC LIMIT 1 OFFSET 2000
+                 )",
+                [],
+            );
+        }
+    }
+
+    pub fn lookup_video_job(&self, job_id: &str) -> Option<(String, String)> {
+        let conn = self.lock_conn().ok()?;
+        conn.query_row(
+            "SELECT backend_id, client_id FROM video_jobs WHERE job_id = ?1",
+            params![job_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok()
     }
 
     // ---- Backends ----
@@ -719,11 +888,17 @@ impl ConfigDb {
     }
 
     pub fn get_backend(&self, id: &str) -> Option<Backend> {
-        self.snapshot().backends.iter().find(|b| b.id == id).cloned()
+        let snap = self.snapshot();
+        snap.backends_by_id
+            .get(id)
+            .and_then(|&idx| snap.backends.get(idx))
+            .cloned()
     }
 
     /// Upserts a backend by `id` (or by `name` if `id` is omitted/empty) using `UPDATE`
-    /// so foreign keys never cascade, and preserves stored `api_key` when `api_key` is None/empty.
+    /// so foreign keys never cascade. Preserves stored `api_key` when `api_key` is None/empty
+    /// unless `clear_api_key` is explicitly set to `true`.
+    #[allow(clippy::too_many_arguments)]
     pub fn upsert_backend(
         &self,
         id: Option<String>,
@@ -731,34 +906,56 @@ impl ConfigDb {
         kind: String,
         base_url: String,
         api_key: Option<String>,
+        clear_api_key: bool,
         enabled: bool,
         manual_voices: Vec<String>,
     ) -> Result<Backend, String> {
         let clean_url = base_url.trim_end_matches('/').to_string();
         let voices_json = serde_json::to_string(&manual_voices).map_err(|e| e.to_string())?;
-        let key_opt = api_key.filter(|s| !s.trim().is_empty());
+        let key_opt = if clear_api_key {
+            None
+        } else {
+            api_key.filter(|s| !s.trim().is_empty())
+        };
 
         let target_id = {
             let conn = self.lock_conn()?;
-            let existing_id: Option<String> = if let Some(ref eid) = id.as_deref().filter(|s| !s.is_empty()) {
-                conn.query_row("SELECT id FROM backends WHERE id = ?1", params![eid], |r| r.get(0))
+            let existing_id: Option<String> =
+                if let Some(eid) = id.as_deref().filter(|s| !s.is_empty()) {
+                    conn.query_row("SELECT id FROM backends WHERE id = ?1", params![eid], |r| {
+                        r.get(0)
+                    })
                     .optional()
                     .map_err(|e| e.to_string())?
-            } else {
-                conn.query_row("SELECT id FROM backends WHERE name = ?1", params![name], |r| r.get(0))
+                } else {
+                    conn.query_row(
+                        "SELECT id FROM backends WHERE name = ?1",
+                        params![name],
+                        |r| r.get(0),
+                    )
                     .optional()
                     .map_err(|e| e.to_string())?
-            };
+                };
 
             if let Some(eid) = existing_id {
-                conn.execute(
-                    "UPDATE backends SET name=?1, kind=?2, base_url=?3, api_key=COALESCE(?4, api_key), enabled=?5, manual_voices_json=?6 WHERE id=?7",
-                    params![name, kind, clean_url, key_opt, enabled as i64, voices_json, eid],
-                )
-                .map_err(|e| e.to_string())?;
+                if clear_api_key {
+                    conn.execute(
+                        "UPDATE backends SET name=?1, kind=?2, base_url=?3, api_key=NULL, enabled=?4, manual_voices_json=?5 WHERE id=?6",
+                        params![name, kind, clean_url, enabled as i64, voices_json, eid],
+                    )
+                    .map_err(|e| e.to_string())?;
+                } else {
+                    conn.execute(
+                        "UPDATE backends SET name=?1, kind=?2, base_url=?3, api_key=COALESCE(?4, api_key), enabled=?5, manual_voices_json=?6 WHERE id=?7",
+                        params![name, kind, clean_url, key_opt, enabled as i64, voices_json, eid],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
                 eid
             } else {
-                let new_id = id.filter(|s| !s.is_empty()).unwrap_or_else(|| Uuid::new_v4().to_string());
+                let new_id = id
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| Uuid::new_v4().to_string());
                 let now = Utc::now().to_rfc3339();
                 conn.execute(
                     "INSERT INTO backends (id, name, kind, base_url, api_key, enabled, healthy, manual_voices_json, created_at)
@@ -787,7 +984,7 @@ impl ConfigDb {
         Ok(n > 0)
     }
 
-    pub fn update_backend_health(&self, id: &str, healthy: bool, error: Option<&str>) {
+    pub fn update_backend_health_no_reload(&self, id: &str, healthy: bool, error: Option<&str>) {
         if let Ok(conn) = self.lock_conn() {
             let now = Utc::now().to_rfc3339();
             let _ = conn.execute(
@@ -795,7 +992,6 @@ impl ConfigDb {
                 params![healthy as i64, now, error, id],
             );
         }
-        let _ = self.reload_snapshot();
     }
 
     // ---- Discovered models & voices ----
@@ -824,29 +1020,31 @@ impl ConfigDb {
         Ok(rows.filter_map(Result::ok).collect())
     }
 
-    pub fn replace_discovered_models(&self, backend_id: &str, models: &[DiscoveredModel]) {
+    pub fn replace_discovered_models_no_reload(&self, backend_id: &str, models: &[DiscoveredModel]) {
         if let Ok(conn) = self.lock_conn() {
-            let _ = conn.execute(
-                "DELETE FROM discovered_models WHERE backend_id = ?1",
-                params![backend_id],
-            );
-            for m in models {
-                let _ = conn.execute(
-                    "INSERT OR REPLACE INTO discovered_models (backend_id, upstream_id, modality, context_length, max_output_tokens, raw_meta_json, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    params![
-                        m.backend_id,
-                        m.upstream_id,
-                        m.modality,
-                        m.context_length,
-                        m.max_output_tokens,
-                        serde_json::to_string(&m.raw_meta).unwrap_or_else(|_| "{}".to_string()),
-                        m.updated_at
-                    ],
+            if let Ok(tx) = conn.unchecked_transaction() {
+                let _ = tx.execute(
+                    "DELETE FROM discovered_models WHERE backend_id = ?1",
+                    params![backend_id],
                 );
+                for m in models {
+                    let _ = tx.execute(
+                        "INSERT OR REPLACE INTO discovered_models (backend_id, upstream_id, modality, context_length, max_output_tokens, raw_meta_json, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        params![
+                            m.backend_id,
+                            m.upstream_id,
+                            m.modality,
+                            m.context_length,
+                            m.max_output_tokens,
+                            serde_json::to_string(&m.raw_meta).unwrap_or_else(|_| "{}".to_string()),
+                            m.updated_at
+                        ],
+                    );
+                }
+                let _ = tx.commit();
             }
         }
-        let _ = self.reload_snapshot();
     }
 
     pub fn list_discovered_models(&self) -> Vec<DiscoveredModel> {
@@ -869,24 +1067,26 @@ impl ConfigDb {
         Ok(rows.filter_map(Result::ok).collect())
     }
 
-    pub fn replace_discovered_voices(&self, backend_id: &str, voices: &[String]) {
+    pub fn replace_discovered_voices_no_reload(&self, backend_id: &str, voices: &[String]) {
         if let Ok(conn) = self.lock_conn() {
-            let now = Utc::now().to_rfc3339();
-            let _ = conn.execute(
-                "DELETE FROM discovered_voices WHERE backend_id = ?1",
-                params![backend_id],
-            );
-            for v in voices {
-                let _ = conn.execute(
-                    "INSERT OR REPLACE INTO discovered_voices (backend_id, upstream_voice, updated_at) VALUES (?1, ?2, ?3)",
-                    params![backend_id, v, now],
+            if let Ok(tx) = conn.unchecked_transaction() {
+                let now = Utc::now().to_rfc3339();
+                let _ = tx.execute(
+                    "DELETE FROM discovered_voices WHERE backend_id = ?1",
+                    params![backend_id],
                 );
+                for v in voices {
+                    let _ = tx.execute(
+                        "INSERT OR REPLACE INTO discovered_voices (backend_id, upstream_voice, updated_at) VALUES (?1, ?2, ?3)",
+                        params![backend_id, v, now],
+                    );
+                }
+                let _ = tx.commit();
             }
         }
-        let _ = self.reload_snapshot();
     }
 
-    // ---- Model Aliases (ON CONFLICT DO UPDATE — never deletes) ----
+    // ---- Model Aliases (UPDATE in place — never cascades) ----
 
     fn read_model_aliases_locked(conn: &Connection) -> Result<Vec<ModelAlias>, String> {
         let mut stmt = conn
@@ -908,8 +1108,10 @@ impl ConfigDb {
                     upstream_model: r.get(3)?,
                     modality: r.get(4)?,
                     default_params: serde_json::from_str(&dp).unwrap_or_else(|_| json!({})),
-                    input_modalities: serde_json::from_str(&im).unwrap_or_else(|_| vec!["text".into(), "image".into()]),
-                    output_modalities: serde_json::from_str(&om).unwrap_or_else(|_| vec!["text".into()]),
+                    input_modalities: serde_json::from_str(&im)
+                        .unwrap_or_else(|_| default_input_modalities()),
+                    output_modalities: serde_json::from_str(&om)
+                        .unwrap_or_else(|_| default_output_modalities()),
                     supported_parameters: serde_json::from_str(&sp).unwrap_or_default(),
                     context_override: r.get(9)?,
                     enabled: r.get::<_, i64>(10)? != 0,
@@ -927,9 +1129,13 @@ impl ConfigDb {
         {
             let conn = self.lock_conn()?;
             let existing_id: Option<String> = if !a.id.is_empty() {
-                conn.query_row("SELECT id FROM model_aliases WHERE id = ?1", params![a.id], |r| r.get(0))
-                    .optional()
-                    .map_err(|e| e.to_string())?
+                conn.query_row(
+                    "SELECT id FROM model_aliases WHERE id = ?1",
+                    params![a.id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
             } else {
                 conn.query_row(
                     "SELECT id FROM model_aliases WHERE alias_name = ?1",
@@ -941,8 +1147,10 @@ impl ConfigDb {
             };
 
             let dp = serde_json::to_string(&a.default_params).unwrap_or_else(|_| "{}".into());
-            let im = serde_json::to_string(&a.input_modalities).unwrap_or_else(|_| "[\"text\",\"image\"]".into());
-            let om = serde_json::to_string(&a.output_modalities).unwrap_or_else(|_| "[\"text\"]".into());
+            let im = serde_json::to_string(&a.input_modalities)
+                .unwrap_or_else(|_| "[\"text\",\"image\"]".into());
+            let om = serde_json::to_string(&a.output_modalities)
+                .unwrap_or_else(|_| "[\"text\"]".into());
             let sp = serde_json::to_string(&a.supported_parameters).unwrap_or_else(|_| "[]".into());
 
             if let Some(eid) = existing_id {
@@ -951,7 +1159,19 @@ impl ConfigDb {
                     "UPDATE model_aliases SET alias_name=?1, backend_id=?2, upstream_model=?3, modality=?4,
                      default_params_json=?5, input_modalities_json=?6, output_modalities_json=?7,
                      supported_parameters_json=?8, context_override=?9, enabled=?10 WHERE id=?11",
-                    params![a.alias_name, a.backend_id, a.upstream_model, a.modality, dp, im, om, sp, a.context_override, a.enabled as i64, a.id],
+                    params![
+                        a.alias_name,
+                        a.backend_id,
+                        a.upstream_model,
+                        a.modality,
+                        dp,
+                        im,
+                        om,
+                        sp,
+                        a.context_override,
+                        a.enabled as i64,
+                        a.id
+                    ],
                 )
                 .map_err(|e| e.to_string())?;
             } else {
@@ -962,7 +1182,19 @@ impl ConfigDb {
                     "INSERT INTO model_aliases
                      (id, alias_name, backend_id, upstream_model, modality, default_params_json, input_modalities_json, output_modalities_json, supported_parameters_json, context_override, enabled)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                    params![a.id, a.alias_name, a.backend_id, a.upstream_model, a.modality, dp, im, om, sp, a.context_override, a.enabled as i64],
+                    params![
+                        a.id,
+                        a.alias_name,
+                        a.backend_id,
+                        a.upstream_model,
+                        a.modality,
+                        dp,
+                        im,
+                        om,
+                        sp,
+                        a.context_override,
+                        a.enabled as i64
+                    ],
                 )
                 .map_err(|e| e.to_string())?;
             }
@@ -1012,9 +1244,13 @@ impl ConfigDb {
         {
             let conn = self.lock_conn()?;
             let existing_id: Option<String> = if !v.id.is_empty() {
-                conn.query_row("SELECT id FROM voice_aliases WHERE id = ?1", params![v.id], |r| r.get(0))
-                    .optional()
-                    .map_err(|e| e.to_string())?
+                conn.query_row(
+                    "SELECT id FROM voice_aliases WHERE id = ?1",
+                    params![v.id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
             } else {
                 conn.query_row(
                     "SELECT id FROM voice_aliases WHERE alias_name = ?1",
@@ -1029,7 +1265,14 @@ impl ConfigDb {
                 v.id = eid;
                 conn.execute(
                     "UPDATE voice_aliases SET alias_name=?1, backend_id=?2, upstream_model=?3, upstream_voice=?4, enabled=?5 WHERE id=?6",
-                    params![v.alias_name, v.backend_id, v.upstream_model, v.upstream_voice, v.enabled as i64, v.id],
+                    params![
+                        v.alias_name,
+                        v.backend_id,
+                        v.upstream_model,
+                        v.upstream_voice,
+                        v.enabled as i64,
+                        v.id
+                    ],
                 )
                 .map_err(|e| e.to_string())?;
             } else {
@@ -1039,7 +1282,14 @@ impl ConfigDb {
                 conn.execute(
                     "INSERT INTO voice_aliases (id, alias_name, backend_id, upstream_model, upstream_voice, enabled)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![v.id, v.alias_name, v.backend_id, v.upstream_model, v.upstream_voice, v.enabled as i64],
+                    params![
+                        v.id,
+                        v.alias_name,
+                        v.backend_id,
+                        v.upstream_model,
+                        v.upstream_voice,
+                        v.enabled as i64
+                    ],
                 )
                 .map_err(|e| e.to_string())?;
             }
@@ -1087,19 +1337,19 @@ impl ConfigDb {
     pub fn upsert_client(&self, mut c: ClientProfile) -> Result<ClientProfile, String> {
         {
             let conn = self.lock_conn()?;
-            let existing: Option<(String, String)> = if !c.id.is_empty() {
+            let existing: Option<(String, String, Option<String>)> = if !c.id.is_empty() {
                 conn.query_row(
-                    "SELECT id, created_at FROM client_profiles WHERE id = ?1",
+                    "SELECT id, created_at, description FROM client_profiles WHERE id = ?1",
                     params![c.id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()
                 .map_err(|e| e.to_string())?
             } else {
                 conn.query_row(
-                    "SELECT id, created_at FROM client_profiles WHERE name = ?1",
+                    "SELECT id, created_at, description FROM client_profiles WHERE name = ?1",
                     params![c.name],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()
                 .map_err(|e| e.to_string())?
@@ -1107,12 +1357,23 @@ impl ConfigDb {
 
             let dp = serde_json::to_string(&c.default_params).unwrap_or_else(|_| "{}".into());
 
-            if let Some((eid, created_at)) = existing {
+            if let Some((eid, created_at, prev_desc)) = existing {
                 c.id = eid;
                 c.created_at = created_at;
+                if c.description.is_none() {
+                    c.description = prev_desc;
+                }
                 conn.execute(
                     "UPDATE client_profiles SET name=?1, description=?2, allow_all_models=?3, capture_bodies=?4, default_params_json=?5, enabled=?6 WHERE id=?7",
-                    params![c.name, c.description, c.allow_all_models as i64, c.capture_bodies as i64, dp, c.enabled as i64, c.id],
+                    params![
+                        c.name,
+                        c.description,
+                        c.allow_all_models as i64,
+                        c.capture_bodies as i64,
+                        dp,
+                        c.enabled as i64,
+                        c.id
+                    ],
                 )
                 .map_err(|e| e.to_string())?;
             } else {
@@ -1125,7 +1386,16 @@ impl ConfigDb {
                 conn.execute(
                     "INSERT INTO client_profiles (id, name, description, allow_all_models, capture_bodies, default_params_json, enabled, created_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                    params![c.id, c.name, c.description, c.allow_all_models as i64, c.capture_bodies as i64, dp, c.enabled as i64, c.created_at],
+                    params![
+                        c.id,
+                        c.name,
+                        c.description,
+                        c.allow_all_models as i64,
+                        c.capture_bodies as i64,
+                        dp,
+                        c.enabled as i64,
+                        c.created_at
+                    ],
                 )
                 .map_err(|e| e.to_string())?;
             }
@@ -1169,8 +1439,10 @@ impl ConfigDb {
                 model_name: r.get(2)?,
                 backend_id: r.get(3)?,
                 upstream_model: r.get(4)?,
-                input_modalities: serde_json::from_str(&im).unwrap_or_else(|_| vec!["text".into(), "image".into()]),
-                output_modalities: serde_json::from_str(&om).unwrap_or_else(|_| vec!["text".into()]),
+                input_modalities: serde_json::from_str(&im)
+                    .unwrap_or_else(|_| default_input_modalities()),
+                output_modalities: serde_json::from_str(&om)
+                    .unwrap_or_else(|_| default_output_modalities()),
                 supported_parameters: serde_json::from_str(&sp).unwrap_or_default(),
                 context_override: r.get(8)?,
                 param_overrides: serde_json::from_str(&po).unwrap_or_else(|_| json!({})),
@@ -1178,7 +1450,9 @@ impl ConfigDb {
             })
         };
         if let Some(cid) = client_id {
-            let rows = stmt.query_map(params![cid], map_row).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![cid], map_row)
+                .map_err(|e| e.to_string())?;
             Ok(rows.filter_map(Result::ok).collect())
         } else {
             let rows = stmt.query_map([], map_row).map_err(|e| e.to_string())?;
@@ -1199,13 +1473,20 @@ impl ConfigDb {
         }
     }
 
-    pub fn upsert_client_exposure(&self, mut ex: ClientModelExposure) -> Result<ClientModelExposure, String> {
+    pub fn upsert_client_exposure(
+        &self,
+        mut ex: ClientModelExposure,
+    ) -> Result<ClientModelExposure, String> {
         {
             let conn = self.lock_conn()?;
             let existing_id: Option<String> = if !ex.id.is_empty() {
-                conn.query_row("SELECT id FROM client_model_exposures WHERE id = ?1", params![ex.id], |r| r.get(0))
-                    .optional()
-                    .map_err(|e| e.to_string())?
+                conn.query_row(
+                    "SELECT id FROM client_model_exposures WHERE id = ?1",
+                    params![ex.id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
             } else {
                 conn.query_row(
                     "SELECT id FROM client_model_exposures WHERE client_id = ?1 AND model_name = ?2",
@@ -1216,9 +1497,12 @@ impl ConfigDb {
                 .map_err(|e| e.to_string())?
             };
 
-            let im = serde_json::to_string(&ex.input_modalities).unwrap_or_else(|_| "[\"text\",\"image\"]".into());
-            let om = serde_json::to_string(&ex.output_modalities).unwrap_or_else(|_| "[\"text\"]".into());
-            let sp = serde_json::to_string(&ex.supported_parameters).unwrap_or_else(|_| "[]".into());
+            let im = serde_json::to_string(&ex.input_modalities)
+                .unwrap_or_else(|_| "[\"text\",\"image\"]".into());
+            let om = serde_json::to_string(&ex.output_modalities)
+                .unwrap_or_else(|_| "[\"text\"]".into());
+            let sp =
+                serde_json::to_string(&ex.supported_parameters).unwrap_or_else(|_| "[]".into());
             let po = serde_json::to_string(&ex.param_overrides).unwrap_or_else(|_| "{}".into());
 
             if let Some(eid) = existing_id {
@@ -1227,7 +1511,19 @@ impl ConfigDb {
                     "UPDATE client_model_exposures SET client_id=?1, model_name=?2, backend_id=?3, upstream_model=?4,
                      input_modalities_json=?5, output_modalities_json=?6, supported_parameters_json=?7,
                      context_override=?8, param_overrides_json=?9, enabled=?10 WHERE id=?11",
-                    params![ex.client_id, ex.model_name, ex.backend_id, ex.upstream_model, im, om, sp, ex.context_override, po, ex.enabled as i64, ex.id],
+                    params![
+                        ex.client_id,
+                        ex.model_name,
+                        ex.backend_id,
+                        ex.upstream_model,
+                        im,
+                        om,
+                        sp,
+                        ex.context_override,
+                        po,
+                        ex.enabled as i64,
+                        ex.id
+                    ],
                 )
                 .map_err(|e| e.to_string())?;
             } else {
@@ -1238,7 +1534,19 @@ impl ConfigDb {
                     "INSERT INTO client_model_exposures
                      (id, client_id, model_name, backend_id, upstream_model, input_modalities_json, output_modalities_json, supported_parameters_json, context_override, param_overrides_json, enabled)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                    params![ex.id, ex.client_id, ex.model_name, ex.backend_id, ex.upstream_model, im, om, sp, ex.context_override, po, ex.enabled as i64],
+                    params![
+                        ex.id,
+                        ex.client_id,
+                        ex.model_name,
+                        ex.backend_id,
+                        ex.upstream_model,
+                        im,
+                        om,
+                        sp,
+                        ex.context_override,
+                        po,
+                        ex.enabled as i64
+                    ],
                 )
                 .map_err(|e| e.to_string())?;
             }
@@ -1250,8 +1558,11 @@ impl ConfigDb {
     pub fn delete_client_exposure(&self, id: &str) -> Result<bool, String> {
         let n = {
             let conn = self.lock_conn()?;
-            conn.execute("DELETE FROM client_model_exposures WHERE id = ?1", params![id])
-                .map_err(|e| e.to_string())?
+            conn.execute(
+                "DELETE FROM client_model_exposures WHERE id = ?1",
+                params![id],
+            )
+            .map_err(|e| e.to_string())?
         };
         if n > 0 {
             self.reload_snapshot()?;
@@ -1296,7 +1607,11 @@ impl ConfigDb {
         role: String,
         client_id: Option<String>,
     ) -> Result<(ApiKeyRecord, String), String> {
-        let prefix_tag = if role == "admin" { "uem_admin" } else { "uem_client" };
+        let prefix_tag = if role == "admin" {
+            "uem_admin"
+        } else {
+            "uem_client"
+        };
         let (raw, key_hash, key_prefix) = generate_api_key(prefix_tag);
         let id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
@@ -1349,7 +1664,7 @@ impl ConfigDb {
         Some(rec)
     }
 
-    /// Flushes debounced `last_used_at` timestamps in one batch (called by background timer & shutdown).
+    /// Flushes debounced `last_used_at` timestamps in one transaction (background timer & shutdown).
     pub fn flush_key_last_used(&self) {
         let batch: HashMap<String, String> = {
             let Ok(mut touches) = self.pending_key_touches.lock() else {
@@ -1361,11 +1676,14 @@ impl ConfigDb {
             return;
         }
         if let Ok(conn) = self.lock_conn() {
-            for (id, ts) in batch {
-                let _ = conn.execute(
-                    "UPDATE api_keys SET last_used_at = ?1 WHERE id = ?2",
-                    params![ts, id],
-                );
+            if let Ok(tx) = conn.unchecked_transaction() {
+                for (id, ts) in batch {
+                    let _ = tx.execute(
+                        "UPDATE api_keys SET last_used_at = ?1 WHERE id = ?2",
+                        params![ts, id],
+                    );
+                }
+                let _ = tx.commit();
             }
         }
     }
@@ -1380,7 +1698,8 @@ mod tests {
         let base = std::env::temp_dir().join(format!("uem-db-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&base).unwrap();
         let db = ConfigDb::open(&base.join("config.db")).unwrap();
-        db.ensure_bootstrap("admin", Some("testpass123"), 720, 30, 30).unwrap();
+        db.ensure_bootstrap("admin", Some("testpass123"), 720, 30, 30)
+            .unwrap();
 
         let client = db
             .upsert_client(ClientProfile {
@@ -1414,12 +1733,11 @@ mod tests {
         })
         .unwrap();
 
-        // Update the client by name (empty id, just like GUI/CLI)
         let updated = db
             .upsert_client(ClientProfile {
                 id: String::new(),
                 name: "owu".into(),
-                description: Some("v2".into()),
+                description: None,
                 allow_all_models: false,
                 capture_bodies: true,
                 default_params: json!({"temperature": 0.5}),
@@ -1429,13 +1747,67 @@ mod tests {
             .unwrap();
 
         assert_eq!(updated.id, client.id, "UUID must be preserved on update");
-        assert!(db.authenticate_key(&raw_key).is_some(), "API key must survive client update");
+        assert_eq!(
+            updated.description.as_deref(),
+            Some("v1"),
+            "None description preserves existing description"
+        );
+        assert!(
+            db.authenticate_key(&raw_key).is_some(),
+            "API key must survive client update"
+        );
         assert_eq!(
             db.list_client_exposures(Some(&client.id)).len(),
             1,
             "exposures must survive client update"
         );
 
+        // Video jobs survive in persistent config.db
+        db.record_video_job("vid-123", "backend-1", &client.id);
+        assert_eq!(
+            db.lookup_video_job("vid-123"),
+            Some(("backend-1".into(), client.id.clone()))
+        );
+
+        // Backend api_key clear works explicitly
+        let b = db
+            .upsert_backend(
+                None,
+                "b1".into(),
+                "basalt".into(),
+                "http://127.0.0.1:8080".into(),
+                Some("secret".into()),
+                false,
+                true,
+                vec![],
+            )
+            .unwrap();
+        assert!(b.has_api_key);
+        let b2 = db
+            .upsert_backend(
+                Some(b.id.clone()),
+                "b1".into(),
+                "basalt".into(),
+                "http://127.0.0.1:8080".into(),
+                None,
+                true,
+                true,
+                vec![],
+            )
+            .unwrap();
+        assert!(!b2.has_api_key);
+
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn minimal_json_deserializes_with_defaults() {
+        let c: ClientProfile = serde_json::from_str(r#"{"name":"dsh"}"#).unwrap();
+        assert!(c.enabled && c.allow_all_models && c.id.is_empty());
+        let a: ModelAlias = serde_json::from_str(
+            r#"{"alias_name":"fast","backend_id":"b1","upstream_model":"m1"}"#,
+        )
+        .unwrap();
+        assert!(a.enabled && a.modality == "text");
     }
 }

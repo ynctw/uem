@@ -3,16 +3,17 @@
 This guide is written for AI agents and automation scripts managing a running **UEM (Unified Endpoint Management)** instance.
 
 ## What UEM Does
-- **Unified OpenAI-compatible surface** (`http://<uem-host>:8090/v1`): `/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/audio/voices` (`/v1/voices`), `/v1/images/generations`, `/v1/images/edits`, `/v1/videos/generations`, and `GET /v1/videos/generations/{id}` (with job ownership enforcement).
-- **Deterministic manual routing:** Resolves strictly by client exposure -> model alias -> voice alias -> enabled discovered upstream model.
-- **Discovery & Open WebUI sync:** Extracts live `n_ctx` (`meta.n_ctx`/`/props`, `n_ctx`/`/v1/status`, `max_model_len`, `/get_model_info`), unifies TTS voice discovery (`/v1/audio/voices`, `/v1/voices`, manual voices), enriches `/v1/models` per client profile, and non-destructively syncs `params.compact_token_threshold` + capabilities via `GET /api/v1/models/export` + `POST /api/v1/models/import`.
-- **Three-tier RAM-first telemetry:** Hot stats, audits, and opt-in captured bodies write to `UEM_SCRATCH_DIR` (`/scratch` tmpfs), flush to date-bucketed JSONL in `UEM_LOG_DIR` (`/logs`) on `flush_interval_minutes` (default `720` = 12h) and after graceful drain on `SIGTERM`, and stream-compress files older than `archive_after_days` (default `30`) to `UEM_ARCHIVE_DIR` (`/archive/*.jsonl.zst`).
+- **Unified OpenAI-compatible surface** (`http://<uem-host>:8090/v1`): `/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/audio/voices` (`/v1/voices`), `/v1/images/generations`, `/v1/images/edits`, `/v1/videos/generations`, and `GET /v1/videos/generations/{id}` (with persistent job ownership enforcement in `/data/config.db`).
+- **Deterministic manual routing:** Resolves strictly by client exposure -> model alias -> voice alias (validated against client isolation) -> enabled discovered upstream model (healthy backends preferred deterministically).
+- **Discovery & Open WebUI sync:** Extracts live `n_ctx` (`meta.n_ctx`/`/props`, `n_ctx`/`/v1/status`, `max_model_len`, `/get_model_info`), unifies TTS voice discovery (`/v1/audio/voices`, `/v1/voices`, manual voices), enriches `/v1/models` per client profile, and non-destructively syncs `params.compact_token_threshold` + capabilities via `GET /api/v1/models/export` (fallback `/api/v1/models`) + `POST /api/v1/models/import`.
+- **Three-tier RAM-first telemetry:** Hot request stats (`request_logs`) and audit events (`audit_logs`) write asynchronously to `UEM_SCRATCH_DIR` (`/scratch` tmpfs), flush to date-bucketed JSONL in `UEM_LOG_DIR` (`/logs`) on `flush_interval_minutes` (default `720` = 12h) and after graceful drain on `SIGTERM`, and atomically stream-compress files older than `archive_after_days` (default `30`) to `UEM_ARCHIVE_DIR` (`/archive/*.jsonl.zst`). Opt-in raw body captures (`body_captures`) remain strictly in the `/scratch` tmpfs ring buffer (`UEM_SCRATCH_MAX_BODIES`) and are never written to `/logs` on SSD.
 
-## Authentication
-- All `/api/admin/*` endpoints require an **admin Bearer key** (`uem_admin_...`).
+## Authentication & Secret Handling
+- All `/api/admin/*` endpoints require an **admin Bearer key** (`uem_admin_...`) or a Web GUI `HttpOnly` session cookie.
 - All `/v1/*` inference endpoints fail closed (`401`) unless a valid `uem_client_...` (or `uem_admin_...`) Bearer key is provided (or `UEM_ALLOW_UNAUTHENTICATED_DEFAULT=true` is explicitly set).
-- Stored backend and OWU `api_key` values are never returned in API responses (`has_api_key: true/false` is returned instead); omitting `api_key` on update preserves the stored secret.
+- Stored backend and OWU `api_key` values are never returned in API responses (`has_api_key: true/false` is returned instead). Omitting `api_key` (or passing `""`) on update preserves the stored secret; pass `"clear_api_key": true` to explicitly remove it.
 - Updating a client profile, backend, alias, or exposure updates in place (preserving UUIDs, API keys, and exposures).
+- `POST /api/auth/password` requires `current_password` when authenticated via browser session cookie, and does **not** require `current_password` when authenticated via an `uem_admin_...` Bearer token.
 
 ```bash
 export UEM_URL="http://10.57.1.27:8090"
@@ -21,44 +22,45 @@ export UEM_ADMIN_TOKEN="uem_admin_..."
 export UEM_CUSTOM_CA_BUNDLE="/path/to/lab-root-ca.pem"
 ```
 
----
+## Parameter Defaults & Force-Overrides (`!key`)
+In `client.default_params`, `alias.default_params`, and `exposure.param_overrides` (merged in that precedence order, lowest to highest):
+- `"temperature": 0.6` — **default-if-absent**: applied only if the client did not specify `temperature`.
+- `"!reasoning_effort": "high"` — **force-override**: always overwrites the client's value (works on both JSON inference endpoints and multipart endpoints like `/v1/audio/transcriptions` and `/v1/images/edits`).
 
 ## Complete Admin REST API Endpoints
 
-| Method & Path | Purpose |
+| Method & Path | Purpose & Minimal JSON Body |
 |---|---|
 | `GET /api/admin/status` | Server version, storage paths, TLS flags, settings, OWU sync status, counts |
 | `GET /api/admin/backends` | List backends, `discovered_models`, and `discovered_voices` |
-| `POST /api/admin/backends` | Create or update backend (matches existing by `id` or `name`; omits `api_key` to keep stored) |
+| `POST /api/admin/backends` | Upsert backend: `{"name","kind","base_url","api_key"?,"clear_api_key"?,"enabled"?,"manual_voices"?,"id"?}` |
 | `DELETE /api/admin/backends/{id}` | Delete backend |
-| `POST /api/admin/poll` | Trigger concurrent discovery poll across all backends (+ OWU sync if enabled) |
+| `POST /api/admin/poll` | Concurrent discovery poll across all backends (+ OWU sync if enabled; surfaces `owu_sync_error`) |
 | `GET /api/admin/aliases` | List model aliases |
-| `POST /api/admin/aliases` | Create or update model alias (`id` or `alias_name`) |
+| `POST /api/admin/aliases` | Upsert model alias: `{"alias_name","backend_id","upstream_model","modality"?,"default_params"?,"input_modalities"?,"output_modalities"?,"supported_parameters"?,"context_override"?,"enabled"?,"id"?}` |
 | `DELETE /api/admin/aliases/{id}` | Delete model alias |
 | `GET /api/admin/voice-aliases` | List TTS voice aliases |
-| `POST /api/admin/voice-aliases` | Create or update TTS voice alias |
-| `DELETE /api/admin/voice-aliases/{id}` | Delete TTS voice alias |
+| `POST /api/admin/voice-aliases` | Upsert voice alias: `{"alias_name","backend_id","upstream_voice","upstream_model"?,"enabled"?,"id"?}` |
+| `DELETE /api/admin/voice-aliases/{id}` | Delete voice alias |
 | `GET /api/admin/clients` | List client profiles and exposures |
-| `POST /api/admin/clients` | Create or update client profile (preserves UUID, keys, and exposures) |
+| `POST /api/admin/clients` | Upsert client profile: `{"name","description"?,"allow_all_models"?,"capture_bodies"?,"default_params"?,"enabled"?,"id"?}` |
 | `DELETE /api/admin/clients/{id}` | Delete client profile (cascades its keys & exposures) |
 | `GET /api/admin/exposures[?client_id=...]` | List per-client model exposures |
-| `POST /api/admin/exposures` | Create or update per-client model exposure & metadata enrichment |
+| `POST /api/admin/exposures` | Upsert exposure: `{"client_id","model_name","backend_id"?,"upstream_model"?,"input_modalities"?,"output_modalities"?,"supported_parameters"?,"context_override"?,"param_overrides"?,"enabled"?,"id"?}` |
 | `DELETE /api/admin/exposures/{id}` | Delete client model exposure |
 | `GET /api/admin/keys` | List API keys (prefix only) |
-| `POST /api/admin/keys` | Generate `admin` or `client` Bearer key (plaintext returned once) |
+| `POST /api/admin/keys` | Generate key: `{"name","role":"admin"\|"client","client_id"?}` (plaintext returned once) |
 | `DELETE /api/admin/keys/{id}` | Revoke API key |
-| `GET /api/admin/settings` | Get `settings` (`global_capture_bodies`, `flush_interval_minutes`, `archive_after_days`, `poll_interval_seconds`) and `owu` |
-| `POST /api/admin/settings` | Update dynamic settings (wakes poll/flush timers immediately) |
-| `POST /api/admin/owu` | Update Open WebUI sync config (blank `api_key` keeps stored key) |
+| `GET /api/admin/settings` | Get `settings` and `owu` config |
+| `POST /api/admin/settings` | Update dynamic settings (`flush_interval_minutes`: `1..=43200`, `archive_after_days`: `1..=3650`, `poll_interval_seconds`: `5..=86400`) |
+| `POST /api/admin/owu` | Update OWU config: `{"enabled","base_url","api_key"?,"clear_api_key"?,"client_id"?,"compact_ratio","sync_capabilities"}` |
 | `POST /api/admin/owu/sync` | Trigger Open WebUI sync immediately |
 | `POST /api/admin/flush` | Flush `/scratch` -> `/logs` and archive old logs immediately |
 | `GET /api/admin/logs?limit=100[&client=...]` | Query recent request stats and audit logs from `/scratch` |
-| `GET /api/admin/logs/{request_id}/body` | Fetch captured raw/rewritten request & raw response body |
+| `GET /api/admin/logs/{request_id}/body` | Fetch captured raw/rewritten request & raw response body from `/scratch` |
 | `GET /api/admin/inspector/stream` | Live SSE stream of captured request/response bodies |
-| `POST /api/auth/password` | Change Web GUI admin password & rotate session secret (`{"username","new_password"}`) |
+| `POST /api/auth/password` | Change admin password & rotate session secret (`{"username","new_password","current_password"?}`) |
 | `GET /metrics` | Prometheus metrics (pass `Authorization: Bearer $UEM_METRICS_TOKEN` if configured) |
-
----
 
 ## `uem ctl` CLI Quick Reference (100% Parity)
 
@@ -78,11 +80,11 @@ uem ctl add-voice --alias narrator --backend-id <TTS_BID> --upstream-voice "af_s
 uem ctl delete-voice <VOICE_ID>
 
 uem ctl clients
-uem ctl add-client --name owu --allow-all false --capture-bodies false
+uem ctl add-client --name owu --description "Open WebUI" --allow-all false --capture-bodies false
 uem ctl delete-client <CLIENT_ID>
 
 uem ctl exposures --client-id <CID>
-uem ctl add-exposure --client-id <CID> --model-name flash-next --input-modalities text,image --output-modalities text
+uem ctl add-exposure --client-id <CID> --model-name flash-next --input-modalities text,image --output-modalities text --param-overrides '{"!reasoning_effort":"high"}'
 uem ctl delete-exposure <EXPOSURE_ID>
 
 uem ctl keys
@@ -99,5 +101,6 @@ uem ctl capture --enabled true
 uem ctl flush
 uem ctl logs --limit 50 --client owu
 uem ctl body <REQUEST_ID>
+uem ctl inspect
 uem ctl change-password --username admin --new-password "new-strong-password"
 ```

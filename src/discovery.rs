@@ -43,9 +43,9 @@ fn infer_modality(backend_kind: &str, model_id: &str) -> String {
     }
 }
 
-/// Polls a single backend for models, context lengths, and (for TTS) voices.
+/// Polls a single backend (without reloading snapshot; caller reloads once per batch).
 /// Returns `true` if any model was added, removed, or changed its context length.
-pub async fn poll_backend(
+async fn poll_backend_inner(
     client: &Client,
     db: &ConfigDb,
     telemetry: &TelemetryStore,
@@ -82,9 +82,9 @@ pub async fn poll_backend(
         Err(e) => last_err = Some(format!("unreachable: {e}")),
     }
 
-    // For TTS backends, probe voices even if /v1/models returned 404
+    // Probe voices for TTS backends (even if /v1/models returned 404) and for generic backends
     let mut tts_voices: Option<Vec<String>> = None;
-    if backend.kind == "tts" {
+    if backend.kind == "tts" || (backend.kind == "generic" && models_ok) {
         if let Some(voices) = probe_tts_voices(client, backend).await {
             tts_voices = Some(voices);
         }
@@ -96,7 +96,12 @@ pub async fn poll_backend(
         if backend.healthy {
             telemetry.record_audit("health", "discovery", &format!("{} DOWN: {}", backend.name, msg));
         }
-        db.update_backend_health(&backend.id, false, Some(&msg));
+        let db_c = db.clone();
+        let bid = backend.id.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            db_c.update_backend_health_no_reload(&bid, false, Some(&msg));
+        })
+        .await;
         telemetry.set_backend_gauge(&backend.name, &backend.kind, false);
         return false;
     }
@@ -104,29 +109,22 @@ pub async fn poll_backend(
     if !backend.healthy {
         telemetry.record_audit("health", "discovery", &format!("{} UP", backend.name));
     }
-    db.update_backend_health(&backend.id, true, None);
     telemetry.set_backend_gauge(&backend.name, &backend.kind, true);
-
-    if let Some(voices) = tts_voices {
-        db.replace_discovered_voices(&backend.id, &voices);
-    }
-
-    if !models_ok {
-        return false;
-    }
 
     let now = Utc::now().to_rfc3339();
     let mut fallback_ctx: Option<i64> = None;
 
-    let needs_fallback = matches!(
-        backend.kind.as_str(),
-        "llamacpp" | "basalt" | "vllm" | "sglang" | "generic"
-    ) && items
-        .iter()
-        .any(|m| extract_context_from_model_json(m).is_none());
+    if models_ok {
+        let needs_fallback = matches!(
+            backend.kind.as_str(),
+            "llamacpp" | "basalt" | "vllm" | "sglang" | "generic"
+        ) && items
+            .iter()
+            .any(|m| extract_context_from_model_json(m).is_none());
 
-    if needs_fallback {
-        fallback_ctx = probe_fallback_context(client, backend).await;
+        if needs_fallback {
+            fallback_ctx = probe_fallback_context(client, backend).await;
+        }
     }
 
     let prev = db.list_discovered_models();
@@ -139,47 +137,75 @@ pub async fn poll_backend(
     let mut discovered = Vec::with_capacity(items.len());
     let mut changed = false;
 
-    for item in items {
-        let Some(id) = item.get("id").and_then(|x| x.as_str()) else {
-            continue;
-        };
-        let ctx = extract_context_from_model_json(&item).or(fallback_ctx);
-        let max_out = item
-            .get("max_output_tokens")
-            .or_else(|| item.pointer("/top_provider/max_completion_tokens"))
-            .and_then(|x| x.as_i64());
-        let modality = infer_modality(&backend.kind, id);
+    if models_ok {
+        for item in items {
+            let Some(id) = item.get("id").and_then(|x| x.as_str()) else {
+                continue;
+            };
+            let ctx = extract_context_from_model_json(&item).or(fallback_ctx);
+            let max_out = item
+                .get("max_output_tokens")
+                .or_else(|| item.pointer("/top_provider/max_completion_tokens"))
+                .and_then(|x| x.as_i64());
+            let modality = infer_modality(&backend.kind, id);
 
-        if let Some(c) = ctx {
-            telemetry.set_model_context_gauge(&backend.name, id, c);
-        }
-        if prev_map.get(id).copied().flatten() != ctx || !prev_map.contains_key(id) {
-            changed = true;
             if let Some(c) = ctx {
-                telemetry.record_audit(
-                    "discovery",
-                    "poller",
-                    &format!("{}/{} context={}", backend.name, id, c),
-                );
+                telemetry.set_model_context_gauge(&backend.name, id, c);
             }
+            if prev_map.get(id).copied().flatten() != ctx || !prev_map.contains_key(id) {
+                changed = true;
+                if let Some(c) = ctx {
+                    telemetry.record_audit(
+                        "discovery",
+                        "poller",
+                        &format!("{}/{} context={}", backend.name, id, c),
+                    );
+                }
+            }
+
+            discovered.push(DiscoveredModel {
+                backend_id: backend.id.clone(),
+                upstream_id: id.to_string(),
+                modality,
+                context_length: ctx,
+                max_output_tokens: max_out,
+                raw_meta: item,
+                updated_at: now.clone(),
+            });
         }
 
-        discovered.push(DiscoveredModel {
-            backend_id: backend.id.clone(),
-            upstream_id: id.to_string(),
-            modality,
-            context_length: ctx,
-            max_output_tokens: max_out,
-            raw_meta: item,
-            updated_at: now.clone(),
-        });
+        if prev_map.len() != discovered.len() {
+            changed = true;
+        }
     }
 
-    if prev_map.len() != discovered.len() {
-        changed = true;
-    }
+    // Batch all ConfigDb writes for this backend on a single blocking thread
+    let db_c = db.clone();
+    let bid = backend.id.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        db_c.update_backend_health_no_reload(&bid, true, None);
+        if let Some(voices) = tts_voices {
+            db_c.replace_discovered_voices_no_reload(&bid, &voices);
+        }
+        if models_ok {
+            db_c.replace_discovered_models_no_reload(&bid, &discovered);
+        }
+    })
+    .await;
 
-    db.replace_discovered_models(&backend.id, &discovered);
+    changed
+}
+
+/// Polls a single backend and reloads the config snapshot once (used after backend upsert).
+pub async fn poll_backend(
+    client: &Client,
+    db: &ConfigDb,
+    telemetry: &TelemetryStore,
+    backend: &Backend,
+) -> bool {
+    let changed = poll_backend_inner(client, db, telemetry, backend).await;
+    let db_c = db.clone();
+    let _ = tokio::task::spawn_blocking(move || db_c.reload_snapshot()).await;
     changed
 }
 
@@ -189,6 +215,8 @@ async fn probe_fallback_context(client: &Client, backend: &Backend) -> Option<i6
         "llamacpp" => &[("/props", &["/default_generation_settings/n_ctx", "/n_ctx"])],
         "basalt" => &[("/v1/status", &["/n_ctx", "/max_context", "/context_length"])],
         "sglang" => &[("/get_model_info", &["/context_length", "/max_context_length"])],
+        // vLLM reports max_model_len directly in /v1/models and has no separate fallback endpoint
+        "vllm" => &[],
         _ => &[
             ("/props", &["/default_generation_settings/n_ctx", "/n_ctx"]),
             ("/v1/status", &["/n_ctx", "/max_context"]),
@@ -198,7 +226,10 @@ async fn probe_fallback_context(client: &Client, backend: &Backend) -> Option<i6
 
     for (path, ptrs) in candidates {
         let url = format!("{base}{path}");
-        let req = add_auth(client.get(&url).timeout(Duration::from_secs(4)), &backend.api_key);
+        let req = add_auth(
+            client.get(&url).timeout(Duration::from_secs(4)),
+            &backend.api_key,
+        );
         if let Ok(resp) = req.send().await {
             if resp.status().is_success() {
                 if let Ok(v) = resp.json::<Value>().await {
@@ -218,12 +249,17 @@ async fn probe_tts_voices(client: &Client, backend: &Backend) -> Option<Vec<Stri
     let base = backend.base_url.trim_end_matches('/');
     for path in ["/v1/audio/voices", "/v1/voices"] {
         let url = format!("{base}{path}");
-        let req = add_auth(client.get(&url).timeout(Duration::from_secs(4)), &backend.api_key);
+        let req = add_auth(
+            client.get(&url).timeout(Duration::from_secs(4)),
+            &backend.api_key,
+        );
         let Ok(resp) = req.send().await else { continue };
         if !resp.status().is_success() {
             continue;
         }
-        let Ok(v) = resp.json::<Value>().await else { continue };
+        let Ok(v) = resp.json::<Value>().await else {
+            continue;
+        };
         let arr = v
             .get("voices")
             .or_else(|| v.get("data"))
@@ -249,14 +285,18 @@ async fn probe_tts_voices(client: &Client, backend: &Backend) -> Option<Vec<Stri
     None
 }
 
-/// Polls all configured backends concurrently and prunes stale Prometheus gauges.
+/// Polls all configured backends concurrently, reloads the snapshot once, and prunes stale Prometheus gauges.
 pub async fn poll_all_backends(client: &Client, db: &ConfigDb, telemetry: &TelemetryStore) -> bool {
     let backends = db.list_backends();
     let futs = backends
         .iter()
-        .map(|b| poll_backend(client, db, telemetry, b));
+        .map(|b| poll_backend_inner(client, db, telemetry, b));
     let results = join_all(futs).await;
     let any_changed = results.into_iter().any(|c| c);
+
+    // Single snapshot reload for the entire poll cycle
+    let db_c = db.clone();
+    let _ = tokio::task::spawn_blocking(move || db_c.reload_snapshot()).await;
 
     // Prune deleted backends / unloaded models from Prometheus gauges
     let snap = db.snapshot();
@@ -285,6 +325,7 @@ pub async fn poll_all_backends(client: &Client, db: &ConfigDb, telemetry: &Telem
 }
 
 /// Builds the normalized OpenRouter/OpenAI-extended model object for `/v1/models`.
+#[allow(clippy::too_many_arguments)]
 pub fn build_enriched_model_json(
     id: &str,
     owned_by: &str,

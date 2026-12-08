@@ -20,7 +20,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use tower_http::cors::CorsLayer;
 
 #[derive(Parser, Debug)]
@@ -121,6 +121,7 @@ async fn run_server() -> Result<(), String> {
         Arc::new(proxy::DeterministicRouteResolver { db: db.clone() });
     let interceptor: Arc<dyn traits::TrafficInterceptor> = Arc::new(traits::NoopInterceptor);
     let settings_notify = Arc::new(Notify::new());
+    let login_semaphore = Arc::new(Semaphore::new(4));
 
     let state = Arc::new(proxy::AppState {
         config: cfg.clone(),
@@ -130,6 +131,7 @@ async fn run_server() -> Result<(), String> {
         router,
         interceptor,
         settings_notify: settings_notify.clone(),
+        login_semaphore,
     });
 
     // Background discovery + Open WebUI sync poller (wakes immediately on settings change)
@@ -145,7 +147,11 @@ async fn run_server() -> Result<(), String> {
                         tracing::warn!(error = %e, "auto OWU sync failed");
                     }
                 }
-                let secs = st.db.get_dynamic_settings().poll_interval_seconds.max(5);
+                let secs = st
+                    .db
+                    .get_dynamic_settings()
+                    .poll_interval_seconds
+                    .clamp(telemetry::MIN_POLL_SECONDS, telemetry::MAX_POLL_SECONDS);
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(secs)) => {},
                     _ = st.settings_notify.notified() => {},
@@ -172,9 +178,11 @@ async fn run_server() -> Result<(), String> {
         tokio::spawn(async move {
             loop {
                 let ds = st.db.get_dynamic_settings();
-                let mins = ds.flush_interval_minutes.max(1);
+                let mins = ds
+                    .flush_interval_minutes
+                    .clamp(telemetry::MIN_FLUSH_MINUTES, telemetry::MAX_FLUSH_MINUTES);
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(mins * 60)) => {
+                    _ = tokio::time::sleep(Duration::from_secs(mins.saturating_mul(60))) => {
                         let tel = st.telemetry.clone();
                         let days = st.db.get_dynamic_settings().archive_after_days;
                         match tokio::task::spawn_blocking(move || tel.flush_and_archive(days)).await {
@@ -279,8 +287,8 @@ async fn run_server() -> Result<(), String> {
     let shutdown_handle = handle.clone();
     tokio::spawn(async move {
         shutdown_signal().await;
-        tracing::info!("shutdown signal received — draining in-flight requests before flush");
-        shutdown_handle.graceful_shutdown(Some(Duration::from_secs(10)));
+        tracing::info!("shutdown signal received — draining in-flight requests (15s cap) before flush");
+        shutdown_handle.graceful_shutdown(Some(Duration::from_secs(15)));
     });
 
     let serve_res = if let (Some(cert), Some(key)) = (&cfg.tls_cert_file, &cfg.tls_key_file) {

@@ -1,5 +1,6 @@
 use crate::tls::build_http_client;
 use clap::Subcommand;
+use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -21,6 +22,8 @@ pub enum CtlCommand {
         url: String,
         #[arg(long)]
         api_key: Option<String>,
+        #[arg(long, default_value_t = false)]
+        clear_api_key: bool,
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         enabled: bool,
         #[arg(long, value_delimiter = ',')]
@@ -152,6 +155,8 @@ pub enum CtlCommand {
         base_url: String,
         #[arg(long, default_value = "")]
         api_key: String,
+        #[arg(long, default_value_t = false)]
+        clear_api_key: bool,
         #[arg(long)]
         client_id: Option<String>,
         #[arg(long, default_value_t = 1.0)]
@@ -185,6 +190,8 @@ pub enum CtlCommand {
     },
     /// Fetch captured raw request/response body for a request_id
     Body { request_id: String },
+    /// Stream live captured raw requests/responses via SSE (Ctrl-C to exit)
+    Inspect,
     /// Toggle global raw body capture on or off
     Capture {
         #[arg(long, action = clap::ArgAction::Set)]
@@ -208,6 +215,41 @@ pub async fn run_ctl(
     let client = build_http_client(ca_bundle)?;
     let base = base_url.trim_end_matches('/');
 
+    // Live SSE inspector stream handled separately
+    if matches!(cmd, CtlCommand::Inspect) {
+        let resp = client
+            .get(format!("{base}/api/admin/inspector/stream"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| format!("SSE connect error: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(format!("server returned HTTP {status}: {txt}"));
+        }
+        eprintln!("Connected to live inspector stream (Ctrl-C to stop)...");
+        let mut stream = resp.bytes_stream();
+        let mut buf = String::new();
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk.map_err(|e| format!("stream error: {e}"))?;
+            buf.push_str(&String::from_utf8_lossy(&bytes));
+            while let Some(pos) = buf.find('\n') {
+                let line = buf[..pos].trim_end_matches('\r').to_string();
+                buf.drain(..=pos);
+                if let Some(data) = line.strip_prefix("data:") {
+                    let payload = data.trim();
+                    if let Ok(val) = serde_json::from_str::<Value>(payload) {
+                        println!("{}", serde_json::to_string_pretty(&val).unwrap());
+                    } else if !payload.is_empty() {
+                        println!("{payload}");
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
     let get = |path: &str| {
         client
             .get(format!("{base}{path}"))
@@ -228,6 +270,21 @@ pub async fn run_ctl(
             .send()
     };
 
+    let fetch_settings_json = || async {
+        let cur_resp = get("/api/admin/settings")
+            .await
+            .map_err(|e| format!("request failed: {e}"))?;
+        let status = cur_resp.status();
+        let text = cur_resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!(
+                "GET /api/admin/settings failed with HTTP {status}: {text}"
+            ));
+        }
+        serde_json::from_str::<Value>(&text)
+            .map_err(|e| format!("invalid settings JSON: {e}"))
+    };
+
     let resp = match cmd {
         CtlCommand::Status => get("/api/admin/status").await,
         CtlCommand::Backends => get("/api/admin/backends").await,
@@ -237,6 +294,7 @@ pub async fn run_ctl(
             kind,
             url,
             api_key,
+            clear_api_key,
             enabled,
             voices,
         } => {
@@ -248,6 +306,7 @@ pub async fn run_ctl(
                     "kind": kind,
                     "base_url": url,
                     "api_key": api_key,
+                    "clear_api_key": clear_api_key,
                     "enabled": enabled,
                     "manual_voices": voices
                 }),
@@ -343,11 +402,13 @@ pub async fn run_ctl(
         }
         CtlCommand::DeleteClient { id } => del(&format!("/api/admin/clients/{id}")).await,
         CtlCommand::Exposures { client_id } => {
-            let mut path = "/api/admin/exposures".to_string();
+            let mut req = client
+                .get(format!("{base}/api/admin/exposures"))
+                .bearer_auth(token);
             if let Some(cid) = client_id {
-                path.push_str(&format!("?client_id={cid}"));
+                req = req.query(&[("client_id", cid)]);
             }
-            get(&path).await
+            req.send().await
         }
         CtlCommand::AddExposure {
             id,
@@ -400,6 +461,7 @@ pub async fn run_ctl(
             enabled,
             base_url,
             api_key,
+            clear_api_key,
             client_id,
             compact_ratio,
             sync_capabilities,
@@ -410,6 +472,7 @@ pub async fn run_ctl(
                     "enabled": enabled,
                     "base_url": base_url,
                     "api_key": api_key,
+                    "clear_api_key": clear_api_key,
                     "client_id": client_id,
                     "compact_ratio": compact_ratio,
                     "sync_capabilities": sync_capabilities
@@ -425,10 +488,7 @@ pub async fn run_ctl(
             archive_after_days,
             poll_interval_seconds,
         } => {
-            let cur_resp = get("/api/admin/settings")
-                .await
-                .map_err(|e| format!("request failed: {e}"))?;
-            let mut v: Value = cur_resp.json().await.map_err(|e| e.to_string())?;
+            let mut v = fetch_settings_json().await?;
             let mut s = v["settings"].take();
             if let Some(b) = global_capture_bodies {
                 s["global_capture_bodies"] = json!(b);
@@ -445,19 +505,22 @@ pub async fn run_ctl(
             post("/api/admin/settings", s).await
         }
         CtlCommand::Flush => post("/api/admin/flush", json!({})).await,
-        CtlCommand::Logs { limit, client } => {
-            let mut path = format!("/api/admin/logs?limit={limit}");
-            if let Some(c) = client {
-                path.push_str(&format!("&client={c}"));
+        CtlCommand::Logs { limit, client: cl } => {
+            let mut req = client
+                .get(format!("{base}/api/admin/logs"))
+                .bearer_auth(token)
+                .query(&[("limit", limit.to_string())]);
+            if let Some(c) = cl {
+                req = req.query(&[("client", c)]);
             }
-            get(&path).await
+            req.send().await
         }
-        CtlCommand::Body { request_id } => get(&format!("/api/admin/logs/{request_id}/body")).await,
+        CtlCommand::Body { request_id } => {
+            get(&format!("/api/admin/logs/{request_id}/body")).await
+        }
+        CtlCommand::Inspect => unreachable!(),
         CtlCommand::Capture { enabled } => {
-            let cur_resp = get("/api/admin/settings")
-                .await
-                .map_err(|e| format!("request failed: {e}"))?;
-            let mut v: Value = cur_resp.json().await.map_err(|e| e.to_string())?;
+            let mut v = fetch_settings_json().await?;
             let mut s = v["settings"].take();
             s["global_capture_bodies"] = json!(enabled);
             post("/api/admin/settings", s).await

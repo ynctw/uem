@@ -1,6 +1,6 @@
 use crate::auth::{
-    constant_time_eq, extract_bearer, extract_session_cookie, sign_session, verify_password,
-    verify_session, SESSION_COOKIE_NAME,
+    constant_time_eq, dummy_verify_password, extract_bearer, extract_session_cookie, sign_session,
+    verify_password, verify_session, SESSION_COOKIE_NAME,
 };
 use crate::db::{
     ClientModelExposure, ClientProfile, DynamicSettings, ModelAlias, OwuConfig, VoiceAlias,
@@ -8,6 +8,10 @@ use crate::db::{
 use crate::discovery::poll_all_backends;
 use crate::owu::sync_open_webui;
 use crate::proxy::AppState;
+use crate::telemetry::{
+    MAX_ARCHIVE_DAYS, MAX_FLUSH_MINUTES, MAX_POLL_SECONDS, MIN_ARCHIVE_DAYS, MIN_FLUSH_MINUTES,
+    MIN_POLL_SECONDS,
+};
 use axum::{
     extract::{Path, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -71,16 +75,27 @@ pub async fn handle_login(
     State(state): State<Arc<AppState>>,
     Json(req): Json<LoginReq>,
 ) -> Response {
-    let Some(hash) = state.db.get_admin_password_hash(&req.username) else {
-        return err(StatusCode::UNAUTHORIZED, "invalid credentials");
+    // Cap concurrent Argon2 verifications to protect CPU/RAM from login-flood DoS
+    let Ok(_permit) = state.login_semaphore.clone().acquire_owned().await else {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "login unavailable");
     };
+
+    let hash_opt = state.db.get_admin_password_hash(&req.username);
     let pw = req.password.clone();
-    let ok = tokio::task::spawn_blocking(move || verify_password(&pw, &hash))
-        .await
-        .unwrap_or(false);
+    let ok = tokio::task::spawn_blocking(move || match hash_opt {
+        Some(hash) => verify_password(&pw, &hash),
+        None => {
+            dummy_verify_password(&pw);
+            false
+        }
+    })
+    .await
+    .unwrap_or(false);
+
     if !ok {
         return err(StatusCode::UNAUTHORIZED, "invalid credentials");
     }
+
     let exp = Utc::now().timestamp() + 86400 * 7;
     let secret = state.db.get_session_secret();
     let tok = sign_session(&req.username, exp, &secret);
@@ -93,8 +108,14 @@ pub async fn handle_login(
         "{SESSION_COOKIE_NAME}={tok}; Path=/; HttpOnly; SameSite=Strict{secure_attr}; Max-Age=604800"
     );
     let mut resp = Json(json!({ "ok": true, "username": req.username })).into_response();
-    if let Ok(hv) = HeaderValue::from_str(&cookie) {
-        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    match HeaderValue::from_str(&cookie) {
+        Ok(hv) => {
+            resp.headers_mut().insert(header::SET_COOKIE, hv);
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "failed to encode Set-Cookie header");
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "failed to issue session cookie");
+        }
     }
     resp
 }
@@ -117,8 +138,13 @@ pub async fn handle_logout(State(state): State<Arc<AppState>>) -> Response {
 
 pub async fn handle_me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     match require_admin(&state, &headers) {
-        Ok(actor) => Json(json!({ "authenticated": true, "actor": actor })).into_response(),
-        Err(_) => (StatusCode::UNAUTHORIZED, Json(json!({ "authenticated": false }))).into_response(),
+        Ok(actor) => {
+            let username = actor.strip_prefix("user:").map(|s| s.to_string());
+            Json(json!({ "authenticated": true, "actor": actor, "username": username }))
+                .into_response()
+        }
+        Err(_) => (StatusCode::UNAUTHORIZED, Json(json!({ "authenticated": false })))
+            .into_response(),
     }
 }
 
@@ -139,12 +165,18 @@ pub async fn handle_change_password(
         Err(r) => return r,
     };
     if req.new_password.len() < 8 {
-        return err(StatusCode::BAD_REQUEST, "password must be at least 8 characters");
+        return err(
+            StatusCode::BAD_REQUEST,
+            "password must be at least 8 characters",
+        );
     }
     // Session-authenticated browser users must confirm current_password
     if actor.starts_with("user:") {
         let Some(cur_pw) = req.current_password.clone() else {
             return err(StatusCode::BAD_REQUEST, "current_password is required");
+        };
+        let Ok(_permit) = state.login_semaphore.clone().acquire_owned().await else {
+            return err(StatusCode::SERVICE_UNAVAILABLE, "auth unavailable");
         };
         let Some(cur_hash) = state.db.get_admin_password_hash(&req.username) else {
             return err(StatusCode::NOT_FOUND, "user not found");
@@ -228,6 +260,8 @@ pub struct BackendUpsertReq {
     pub kind: String,
     pub base_url: String,
     pub api_key: Option<String>,
+    #[serde(default)]
+    pub clear_api_key: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
@@ -247,15 +281,24 @@ pub async fn handle_upsert_backend(
         Ok(a) => a,
         Err(r) => return r,
     };
-    match state.db.upsert_backend(
-        req.id,
-        req.name.clone(),
-        req.kind,
-        req.base_url,
-        req.api_key,
-        req.enabled,
-        req.manual_voices,
-    ) {
+    let db = state.db.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        db.upsert_backend(
+            req.id,
+            req.name,
+            req.kind,
+            req.base_url,
+            req.api_key,
+            req.clear_api_key,
+            req.enabled,
+            req.manual_voices,
+        )
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))
+    .and_then(|r| r);
+
+    match res {
         Ok(b) => {
             state
                 .telemetry
@@ -302,12 +345,13 @@ pub async fn handle_poll_now(State(state): State<Arc<AppState>>, headers: Header
         Err(r) => return r,
     };
     let changed = poll_all_backends(&state.http, &state.db, &state.telemetry).await;
-    let owu_res = if state.db.get_owu_config().enabled {
-        sync_open_webui(&state.http, &state.db, &state.telemetry, &actor)
-            .await
-            .ok()
+    let (owu_res, owu_err) = if state.db.get_owu_config().enabled {
+        match sync_open_webui(&state.http, &state.db, &state.telemetry, &actor).await {
+            Ok(r) => (Some(r), None),
+            Err(e) => (None, Some(e)),
+        }
     } else {
-        None
+        (None, None)
     };
     let snap = state.db.snapshot();
     Json(json!({
@@ -316,6 +360,7 @@ pub async fn handle_poll_now(State(state): State<Arc<AppState>>, headers: Header
         "discovered_models": snap.discovered_models,
         "discovered_voices": snap.discovered_voices,
         "owu_sync": owu_res,
+        "owu_sync_error": owu_err,
     }))
     .into_response()
 }
@@ -577,7 +622,10 @@ pub async fn handle_create_key(
         return err(StatusCode::BAD_REQUEST, "role must be 'admin' or 'client'");
     }
     if req.role == "client" && req.client_id.is_none() {
-        return err(StatusCode::BAD_REQUEST, "client_id is required for client keys");
+        return err(
+            StatusCode::BAD_REQUEST,
+            "client_id is required for client keys",
+        );
     }
     match state.db.create_api_key(req.name, req.role, req.client_id) {
         Ok((record, plaintext)) => {
@@ -629,6 +677,26 @@ pub async fn handle_get_settings(
     .into_response()
 }
 
+pub fn validate_dynamic_settings(ds: &DynamicSettings) -> Result<(), String> {
+    if ds.flush_interval_minutes < MIN_FLUSH_MINUTES || ds.flush_interval_minutes > MAX_FLUSH_MINUTES
+    {
+        return Err(format!(
+            "flush_interval_minutes must be between {MIN_FLUSH_MINUTES} and {MAX_FLUSH_MINUTES}"
+        ));
+    }
+    if ds.archive_after_days < MIN_ARCHIVE_DAYS || ds.archive_after_days > MAX_ARCHIVE_DAYS {
+        return Err(format!(
+            "archive_after_days must be between {MIN_ARCHIVE_DAYS} and {MAX_ARCHIVE_DAYS}"
+        ));
+    }
+    if ds.poll_interval_seconds < MIN_POLL_SECONDS || ds.poll_interval_seconds > MAX_POLL_SECONDS {
+        return Err(format!(
+            "poll_interval_seconds must be between {MIN_POLL_SECONDS} and {MAX_POLL_SECONDS}"
+        ));
+    }
+    Ok(())
+}
+
 pub async fn handle_set_settings(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -638,6 +706,9 @@ pub async fn handle_set_settings(
         Ok(a) => a,
         Err(r) => return r,
     };
+    if let Err(msg) = validate_dynamic_settings(&ds) {
+        return err(StatusCode::BAD_REQUEST, &msg);
+    }
     match state.db.set_dynamic_settings(&ds) {
         Ok(()) => {
             state.settings_notify.notify_waiters();
@@ -733,9 +804,18 @@ pub async fn handle_get_logs(
         return r;
     }
     let lim = q.limit.unwrap_or(100).min(1000);
+    let tel = state.telemetry.clone();
+    let client = q.client.clone();
+    let (requests, audits) = tokio::task::spawn_blocking(move || {
+        let reqs = tel.list_recent_requests(lim, client.as_deref());
+        let auds = tel.list_recent_audits(lim);
+        (reqs, auds)
+    })
+    .await
+    .unwrap_or_default();
     Json(json!({
-        "requests": state.telemetry.list_recent_requests(lim, q.client.as_deref()),
-        "audits": state.telemetry.list_recent_audits(lim),
+        "requests": requests,
+        "audits": audits,
     }))
     .into_response()
 }
@@ -748,9 +828,17 @@ pub async fn handle_get_body(
     if let Err(r) = require_admin(&state, &headers) {
         return r;
     }
-    match state.telemetry.get_body_capture(&request_id) {
-        Some(cap) => Json(cap).into_response(),
-        None => err(StatusCode::NOT_FOUND, "body capture not found (capture may be off or evicted)"),
+    let tel = state.telemetry.clone();
+    let cap = tokio::task::spawn_blocking(move || tel.get_body_capture(&request_id))
+        .await
+        .ok()
+        .flatten();
+    match cap {
+        Some(c) => Json(c).into_response(),
+        None => err(
+            StatusCode::NOT_FOUND,
+            "body capture not found (capture may be off or evicted)",
+        ),
     }
 }
 
@@ -765,7 +853,9 @@ pub async fn handle_inspector_stream(
     let stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
         Ok(cap) => {
             let data = serde_json::to_string(&cap).unwrap_or_default();
-            Some(Ok::<Event, Infallible>(Event::default().event("capture").data(data)))
+            Some(Ok::<Event, Infallible>(
+                Event::default().event("capture").data(data),
+            ))
         }
         Err(_) => None,
     });
@@ -793,4 +883,41 @@ pub async fn handle_metrics(State(state): State<Arc<AppState>>, headers: HeaderM
         body,
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_bounds_validation_rejects_extremes() {
+        assert!(validate_dynamic_settings(&DynamicSettings {
+            global_capture_bodies: false,
+            flush_interval_minutes: 0,
+            archive_after_days: 30,
+            poll_interval_seconds: 30,
+        })
+        .is_err());
+        assert!(validate_dynamic_settings(&DynamicSettings {
+            global_capture_bodies: false,
+            flush_interval_minutes: 720,
+            archive_after_days: 0,
+            poll_interval_seconds: 30,
+        })
+        .is_err());
+        assert!(validate_dynamic_settings(&DynamicSettings {
+            global_capture_bodies: false,
+            flush_interval_minutes: u64::MAX,
+            archive_after_days: 30,
+            poll_interval_seconds: 30,
+        })
+        .is_err());
+        assert!(validate_dynamic_settings(&DynamicSettings {
+            global_capture_bodies: true,
+            flush_interval_minutes: 720,
+            archive_after_days: 30,
+            poll_interval_seconds: 30,
+        })
+        .is_ok());
+    }
 }

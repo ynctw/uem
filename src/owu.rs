@@ -3,7 +3,7 @@ use crate::telemetry::TelemetryStore;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,8 +39,6 @@ pub async fn sync_open_webui(
         });
     }
 
-    // Prefer /api/v1/models/export (returns top-level ModelForm with params/meta);
-    // fall back to /api/v1/models and normalize nested info.params/info.meta if needed.
     let existing_json = match fetch_owu_models(client, base, &cfg.api_key).await {
         Ok(v) => v,
         Err(e) => {
@@ -57,7 +55,7 @@ pub async fn sync_open_webui(
     if let Some(list) = arr {
         for item in list {
             if let Some(id) = item.get("id").and_then(|x| x.as_str()) {
-                existing_map.insert(id.to_string(), normalize_owu_model_form(item));
+                existing_map.insert(id.to_string(), normalize_owu_model_form(item, id));
             }
         }
     }
@@ -67,16 +65,10 @@ pub async fn sync_open_webui(
     let mut skipped_count = 0usize;
 
     for (model_id, (threshold, in_mods, out_mods)) in targets {
-        let mut record = existing_map.get(&model_id).cloned().unwrap_or_else(|| {
-            json!({
-                "id": model_id,
-                "name": model_id,
-                "base_model_id": null,
-                "meta": { "capabilities": {} },
-                "params": {},
-                "is_active": true
-            })
-        });
+        let mut record = existing_map
+            .get(&model_id)
+            .cloned()
+            .unwrap_or_else(|| default_model_form(&model_id, &model_id));
 
         let cur_thresh = record
             .pointer("/params/compact_token_threshold")
@@ -93,12 +85,20 @@ pub async fn sync_open_webui(
             if record.get("meta").and_then(|v| v.as_object()).is_none() {
                 record["meta"] = json!({});
             }
-            if record["meta"].get("capabilities").and_then(|v| v.as_object()).is_none() {
+            if record["meta"]
+                .get("capabilities")
+                .and_then(|v| v.as_object())
+                .is_none()
+            {
                 record["meta"]["capabilities"] = json!({});
             }
             let has_vision = in_mods.iter().any(|m| m == "image");
             let has_img_gen = out_mods.iter().any(|m| m == "image");
-            if record["meta"]["capabilities"].get("vision").and_then(|x| x.as_bool()) != Some(has_vision) {
+            if record["meta"]["capabilities"]
+                .get("vision")
+                .and_then(|x| x.as_bool())
+                != Some(has_vision)
+            {
                 record["meta"]["capabilities"]["vision"] = json!(has_vision);
                 dirty = true;
             }
@@ -195,22 +195,54 @@ async fn fetch_owu_models(client: &Client, base: &str, api_key: &str) -> Result<
         .await
         .map_err(|e| format!("OWU GET /api/v1/models failed: {e}"))?;
     if !resp.status().is_success() {
-        return Err(format!("OWU GET /api/v1/models returned HTTP {}", resp.status()));
+        return Err(format!(
+            "OWU GET /api/v1/models returned HTTP {}",
+            resp.status()
+        ));
     }
     resp.json::<Value>()
         .await
         .map_err(|e| format!("OWU invalid JSON: {e}"))
 }
 
-/// Normalizes an OWU `/api/v1/models` item (which nests stored overrides under `info.params` / `info.meta`)
-/// or an `/api/v1/models/export` `ModelForm` into top-level `ModelForm` shape for `/api/v1/models/import`.
-fn normalize_owu_model_form(item: &Value) -> Value {
+fn default_model_form(id: &str, name: &str) -> Value {
+    json!({
+        "id": id,
+        "name": name,
+        "base_model_id": null,
+        "meta": { "capabilities": {} },
+        "params": {},
+        "is_active": true
+    })
+}
+
+/// Normalizes an OWU `/api/v1/models` item (which nests stored overrides under `info.params`/`info.meta`
+/// or sets `info: null` for uncustomized models) or an `/api/v1/models/export` `ModelForm` into a valid
+/// top-level `ModelForm` shape for `/api/v1/models/import`.
+fn normalize_owu_model_form(item: &Value, id: &str) -> Value {
     if let Some(info) = item.get("info").and_then(|v| v.as_object()) {
         if info.contains_key("params") || info.contains_key("meta") {
             return Value::Object(info.clone());
         }
     }
-    item.clone()
+    // Export format already has top-level `params` or `meta` without an `info` wrapper
+    if item.get("info").is_none() && (item.get("params").is_some() || item.get("meta").is_some()) {
+        return item.clone();
+    }
+    // Fallback `/api/v1/models` item where `info` is `null` or empty: build clean ModelForm
+    let name = item.get("name").and_then(|v| v.as_str()).unwrap_or(id);
+    default_model_form(id, name)
+}
+
+fn default_modalities_for_discovered(modality: &str) -> (Vec<String>, Vec<String>) {
+    match modality {
+        "embedding" => (vec!["text".into()], vec!["text".into()]),
+        "tts" => (vec!["text".into()], vec!["audio".into()]),
+        "asr" => (vec!["audio".into()], vec!["text".into()]),
+        "image" => (vec!["text".into(), "image".into()], vec!["image".into()]),
+        "video" => (vec!["text".into(), "image".into()], vec!["video".into()]),
+        _ => (vec!["text".into(), "image".into()], vec!["text".into()]),
+    }
 }
 
 fn collect_sync_targets(
@@ -219,25 +251,49 @@ fn collect_sync_targets(
 ) -> HashMap<String, (i64, Vec<String>, Vec<String>)> {
     let ratio = cfg.compact_ratio.clamp(0.1, 1.0);
     let snap = db.snapshot();
+
+    let enabled_backends: HashSet<&str> = snap
+        .backends
+        .iter()
+        .filter(|b| b.enabled)
+        .map(|b| b.id.as_str())
+        .collect();
+
     let mut ctx_by_key: HashMap<(String, String), i64> = HashMap::new();
     for d in &snap.discovered_models {
-        if let Some(c) = d.context_length {
-            ctx_by_key.insert((d.backend_id.clone(), d.upstream_id.clone()), c);
+        if enabled_backends.contains(d.backend_id.as_str()) {
+            if let Some(c) = d.context_length {
+                ctx_by_key.insert((d.backend_id.clone(), d.upstream_id.clone()), c);
+            }
         }
     }
 
     let mut out = HashMap::new();
 
-    // Strict client isolation: if OWU is bound to a specific client_id, never leak global models
-    if let Some(ref cid) = cfg.client_id {
-        for ex in snap.exposures.iter().filter(|e| e.enabled && e.client_id == *cid) {
+    let include_global = if let Some(ref cid) = cfg.client_id {
+        let client = snap
+            .clients_by_id
+            .get(cid)
+            .and_then(|&idx| snap.clients.get(idx));
+
+        for ex in snap
+            .exposures
+            .iter()
+            .filter(|e| e.enabled && e.client_id == *cid)
+        {
+            if let Some(ref bid) = ex.backend_id {
+                if !enabled_backends.contains(bid.as_str()) {
+                    continue;
+                }
+            }
             let base_ctx = ex.context_override.or_else(|| {
                 if let (Some(bid), Some(um)) = (&ex.backend_id, &ex.upstream_model) {
                     ctx_by_key.get(&(bid.clone(), um.clone())).copied()
                 } else {
-                    snap.model_aliases
-                        .iter()
-                        .find(|a| a.enabled && a.alias_name == ex.model_name)
+                    snap.model_aliases_by_name
+                        .get(&ex.model_name)
+                        .and_then(|&idx| snap.model_aliases.get(idx))
+                        .filter(|a| enabled_backends.contains(a.backend_id.as_str()))
                         .and_then(|a| {
                             a.context_override.or_else(|| {
                                 ctx_by_key
@@ -248,7 +304,10 @@ fn collect_sync_targets(
                         .or_else(|| {
                             snap.discovered_models
                                 .iter()
-                                .find(|d| d.upstream_id == ex.model_name)
+                                .find(|d| {
+                                    d.upstream_id == ex.model_name
+                                        && enabled_backends.contains(d.backend_id.as_str())
+                                })
                                 .and_then(|d| d.context_length)
                         })
                 }
@@ -257,36 +316,83 @@ fn collect_sync_targets(
                 let thresh = ((c as f64) * ratio).round() as i64;
                 out.insert(
                     ex.model_name.clone(),
-                    (thresh, ex.input_modalities.clone(), ex.output_modalities.clone()),
+                    (
+                        thresh,
+                        ex.input_modalities.clone(),
+                        ex.output_modalities.clone(),
+                    ),
                 );
             }
         }
-        return out;
+
+        // If the bound client has allow_all_models = true, also include global aliases + discovered models
+        client.map(|c| c.enabled && c.allow_all_models).unwrap_or(false)
+    } else {
+        true
+    };
+
+    if include_global {
+        for a in snap
+            .model_aliases
+            .iter()
+            .filter(|a| a.enabled && enabled_backends.contains(a.backend_id.as_str()))
+        {
+            let c = a.context_override.or_else(|| {
+                ctx_by_key
+                    .get(&(a.backend_id.clone(), a.upstream_model.clone()))
+                    .copied()
+            });
+            if let Some(ctx) = c {
+                let thresh = ((ctx as f64) * ratio).round() as i64;
+                out.entry(a.alias_name.clone()).or_insert_with(|| {
+                    (
+                        thresh,
+                        a.input_modalities.clone(),
+                        a.output_modalities.clone(),
+                    )
+                });
+            }
+        }
+        for d in &snap.discovered_models {
+            if !enabled_backends.contains(d.backend_id.as_str()) {
+                continue;
+            }
+            if let Some(ctx) = d.context_length {
+                let thresh = ((ctx as f64) * ratio).round() as i64;
+                let (in_m, out_m) = default_modalities_for_discovered(&d.modality);
+                out.entry(d.upstream_id.clone())
+                    .or_insert_with(|| (thresh, in_m, out_m));
+            }
+        }
     }
 
-    for a in snap.model_aliases.iter().filter(|a| a.enabled) {
-        let c = a
-            .context_override
-            .or_else(|| ctx_by_key.get(&(a.backend_id.clone(), a.upstream_model.clone())).copied());
-        if let Some(ctx) = c {
-            let thresh = ((ctx as f64) * ratio).round() as i64;
-            out.insert(
-                a.alias_name.clone(),
-                (thresh, a.input_modalities.clone(), a.output_modalities.clone()),
-            );
-        }
-    }
-    for d in &snap.discovered_models {
-        if let Some(ctx) = d.context_length {
-            let thresh = ((ctx as f64) * ratio).round() as i64;
-            out.entry(d.upstream_id.clone()).or_insert_with(|| {
-                (
-                    thresh,
-                    vec!["text".into(), "image".into()],
-                    vec!["text".into()],
-                )
-            });
-        }
-    }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_handles_null_info_cleanly() {
+        let raw = json!({
+            "id": "flash-next",
+            "name": "Flash Next",
+            "owned_by": "openai",
+            "info": null
+        });
+        let norm = normalize_owu_model_form(&raw, "flash-next");
+        assert_eq!(norm["id"], "flash-next");
+        assert_eq!(norm["name"], "Flash Next");
+        assert!(norm.get("info").is_none());
+        assert!(norm.get("params").unwrap().is_object());
+        assert!(norm.get("meta").unwrap().is_object());
+    }
+
+    #[test]
+    fn embedding_model_never_gets_vision() {
+        let (in_m, out_m) = default_modalities_for_discovered("embedding");
+        assert!(!in_m.iter().any(|m| m == "image"));
+        assert_eq!(out_m, vec!["text"]);
+    }
 }

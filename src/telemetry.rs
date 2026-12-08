@@ -6,8 +6,16 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
+
+pub const MIN_FLUSH_MINUTES: u64 = 1;
+pub const MAX_FLUSH_MINUTES: u64 = 43_200; // 30 days
+pub const MIN_ARCHIVE_DAYS: u64 = 1;
+pub const MAX_ARCHIVE_DAYS: u64 = 3_650; // 10 years
+pub const MIN_POLL_SECONDS: u64 = 5;
+pub const MAX_POLL_SECONDS: u64 = 86_400; // 24 hours
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestLogEntry {
@@ -77,18 +85,30 @@ struct MetricsState {
     model_context: HashMap<(String, String), i64>,
 }
 
+enum WriterCmd {
+    RecordRequest(RequestLogEntry, Option<BodyCapture>),
+    RecordAudit {
+        ts: String,
+        category: String,
+        actor: String,
+        message: String,
+    },
+    SyncBarrier(mpsc::Sender<()>),
+}
+
 #[derive(Clone)]
 pub struct TelemetryStore {
     scratch_conn: Arc<Mutex<Connection>>,
+    writer_tx: SyncSender<WriterCmd>,
     flush_lock: Arc<Mutex<()>>,
     log_dir: PathBuf,
     archive_dir: PathBuf,
-    scratch_max_bodies: usize,
     live_tx: broadcast::Sender<BodyCapture>,
     metrics: Arc<Mutex<MetricsState>>,
     owu_sync_ok: Arc<AtomicU64>,
     owu_sync_err: Arc<AtomicU64>,
     last_flush_unix: Arc<AtomicI64>,
+    dropped_writes: Arc<AtomicU64>,
 }
 
 impl TelemetryStore {
@@ -156,30 +176,60 @@ impl TelemetryStore {
                 flushed INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_audit_flushed ON audit_logs(flushed, id);
-
-            CREATE TABLE IF NOT EXISTS video_jobs (
-                job_id TEXT PRIMARY KEY,
-                backend_id TEXT NOT NULL,
-                client_id TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            );
             ",
         )
         .map_err(|e| format!("init telemetry schema: {e}"))?;
 
+        let scratch_conn = Arc::new(Mutex::new(conn));
+        let (writer_tx, writer_rx) = mpsc::sync_channel::<WriterCmd>(4096);
+        let writer_conn = scratch_conn.clone();
+        let max_bodies = scratch_max_bodies.max(1) as i64;
+
+        std::thread::Builder::new()
+            .name("uem-telemetry-writer".into())
+            .spawn(move || {
+                while let Ok(cmd) = writer_rx.recv() {
+                    match cmd {
+                        WriterCmd::RecordRequest(entry, body) => {
+                            if let Ok(conn) = writer_conn.lock() {
+                                write_request_row(&conn, &entry, body.as_ref(), max_bodies);
+                            }
+                        }
+                        WriterCmd::RecordAudit {
+                            ts,
+                            category,
+                            actor,
+                            message,
+                        } => {
+                            if let Ok(conn) = writer_conn.lock() {
+                                let _ = conn.execute(
+                                    "INSERT INTO audit_logs (ts, category, actor, message, flushed) VALUES (?1, ?2, ?3, ?4, 0)",
+                                    params![ts, category, actor, message],
+                                );
+                            }
+                        }
+                        WriterCmd::SyncBarrier(ack) => {
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("spawn telemetry writer thread: {e}"))?;
+
         let (live_tx, _) = broadcast::channel(256);
 
         Ok(Self {
-            scratch_conn: Arc::new(Mutex::new(conn)),
+            scratch_conn,
+            writer_tx,
             flush_lock: Arc::new(Mutex::new(())),
             log_dir: log_dir.to_path_buf(),
             archive_dir: archive_dir.to_path_buf(),
-            scratch_max_bodies,
             live_tx,
             metrics: Arc::new(Mutex::new(MetricsState::default())),
             owu_sync_ok: Arc::new(AtomicU64::new(0)),
             owu_sync_err: Arc::new(AtomicU64::new(0)),
             last_flush_unix: Arc::new(AtomicI64::new(0)),
+            dropped_writes: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -187,27 +237,12 @@ impl TelemetryStore {
         self.live_tx.subscribe()
     }
 
-    pub fn record_video_job(&self, job_id: &str, backend_id: &str, client_id: &str) {
-        if let Ok(conn) = self.scratch_conn.lock() {
-            let _ = conn.execute(
-                "INSERT OR REPLACE INTO video_jobs (job_id, backend_id, client_id, created_at) VALUES (?1, ?2, ?3, ?4)",
-                params![job_id, backend_id, client_id, Utc::now().to_rfc3339()],
-            );
-            let _ = conn.execute(
-                "DELETE FROM video_jobs WHERE job_id NOT IN (SELECT job_id FROM video_jobs ORDER BY created_at DESC LIMIT 2000)",
-                [],
-            );
+    /// Waits for all queued async telemetry writes to commit to scratch SQLite.
+    pub fn drain_pending_writes(&self) {
+        let (tx, rx) = mpsc::channel();
+        if self.writer_tx.send(WriterCmd::SyncBarrier(tx)).is_ok() {
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
         }
-    }
-
-    pub fn lookup_video_job(&self, job_id: &str) -> Option<(String, String)> {
-        let conn = self.scratch_conn.lock().ok()?;
-        conn.query_row(
-            "SELECT backend_id, client_id FROM video_jobs WHERE job_id = ?1",
-            params![job_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .ok()
     }
 
     pub fn record_request(&self, entry: &RequestLogEntry, body: Option<BodyCapture>) {
@@ -240,79 +275,32 @@ impl TelemetryStore {
             }
         }
 
-        if let Ok(conn) = self.scratch_conn.lock() {
-            let _ = conn.execute(
-                "INSERT OR REPLACE INTO request_logs
-                 (ts, request_id, client_name, endpoint, requested_model, backend_id, upstream_model, voice_in, voice_out, stream, status, ttft_ms, total_ms, prompt_tokens, completion_tokens, error, has_body, flushed)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 0)",
-                params![
-                    entry.ts,
-                    entry.request_id,
-                    entry.client_name,
-                    entry.endpoint,
-                    entry.requested_model,
-                    entry.backend_id,
-                    entry.upstream_model,
-                    entry.voice_in,
-                    entry.voice_out,
-                    entry.stream as i64,
-                    entry.status as i64,
-                    entry.ttft_ms.map(|v| v as i64),
-                    entry.total_ms as i64,
-                    entry.prompt_tokens.map(|v| v as i64),
-                    entry.completion_tokens.map(|v| v as i64),
-                    entry.error,
-                    body.is_some() as i64,
-                ],
-            );
-
-            if let Some(ref b) = body {
-                let _ = conn.execute(
-                    "INSERT OR REPLACE INTO body_captures
-                     (request_id, ts, client_name, endpoint, requested_model, upstream_model, raw_request, rewritten_request, raw_response, status, ttft_ms, total_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                    params![
-                        b.request_id,
-                        b.ts,
-                        b.client_name,
-                        b.endpoint,
-                        b.requested_model,
-                        b.upstream_model,
-                        b.raw_request,
-                        b.rewritten_request,
-                        b.raw_response,
-                        b.status as i64,
-                        b.ttft_ms.map(|v| v as i64),
-                        b.total_ms as i64,
-                    ],
-                );
-                let max_b = self.scratch_max_bodies as i64;
-                // Clear has_body for evicted rows before deleting them
-                let _ = conn.execute(
-                    "UPDATE request_logs SET has_body = 0 WHERE request_id IN (
-                        SELECT request_id FROM body_captures WHERE id NOT IN (SELECT id FROM body_captures ORDER BY id DESC LIMIT ?1)
-                     )",
-                    params![max_b],
-                );
-                let _ = conn.execute(
-                    "DELETE FROM body_captures WHERE id NOT IN (SELECT id FROM body_captures ORDER BY id DESC LIMIT ?1)",
-                    params![max_b],
-                );
-            }
+        if let Some(ref b) = body {
+            let _ = self.live_tx.send(b.clone());
         }
 
-        if let Some(b) = body {
-            let _ = self.live_tx.send(b);
+        if self
+            .writer_tx
+            .try_send(WriterCmd::RecordRequest(entry.clone(), body))
+            .is_err()
+        {
+            self.dropped_writes.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     pub fn record_audit(&self, category: &str, actor: &str, message: &str) {
         let ts = Utc::now().to_rfc3339();
-        if let Ok(conn) = self.scratch_conn.lock() {
-            let _ = conn.execute(
-                "INSERT INTO audit_logs (ts, category, actor, message, flushed) VALUES (?1, ?2, ?3, ?4, 0)",
-                params![ts, category, actor, message],
-            );
+        if self
+            .writer_tx
+            .try_send(WriterCmd::RecordAudit {
+                ts,
+                category: category.to_string(),
+                actor: actor.to_string(),
+                message: message.to_string(),
+            })
+            .is_err()
+        {
+            self.dropped_writes.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -353,6 +341,7 @@ impl TelemetryStore {
     }
 
     pub fn list_recent_requests(&self, limit: usize, client: Option<&str>) -> Vec<RequestLogEntry> {
+        self.drain_pending_writes();
         let Ok(conn) = self.scratch_conn.lock() else {
             return vec![];
         };
@@ -400,6 +389,7 @@ impl TelemetryStore {
     }
 
     pub fn get_body_capture(&self, request_id: &str) -> Option<BodyCapture> {
+        self.drain_pending_writes();
         let conn = self.scratch_conn.lock().ok()?;
         conn.query_row(
             "SELECT request_id, ts, client_name, endpoint, requested_model, upstream_model, raw_request, rewritten_request, raw_response, status, ttft_ms, total_ms
@@ -426,6 +416,7 @@ impl TelemetryStore {
     }
 
     pub fn list_recent_audits(&self, limit: usize) -> Vec<AuditLogEntry> {
+        self.drain_pending_writes();
         let Ok(conn) = self.scratch_conn.lock() else {
             return vec![];
         };
@@ -448,12 +439,14 @@ impl TelemetryStore {
     }
 
     /// Serialized (mutex-guarded) flush from /scratch/telemetry.db to date-bucketed JSONL
-    /// files in `log_dir`, then streaming zstd-compression of files older than `archive_after_days`.
+    /// files in `log_dir`, then atomic streaming zstd-compression of files older than `archive_after_days`.
     pub fn flush_and_archive(&self, archive_after_days: u64) -> Result<FlushReport, String> {
         let _guard = self
             .flush_lock
             .lock()
             .map_err(|_| "flush lock poisoned".to_string())?;
+        self.drain_pending_writes();
+
         let now = Utc::now();
         let fallback_day = now.format("%Y-%m-%d").to_string();
         std::fs::create_dir_all(&self.log_dir).map_err(|e| e.to_string())?;
@@ -535,6 +528,7 @@ impl TelemetryStore {
                         writeln!(f, "{line}").map_err(|e| e.to_string())?;
                     }
                 }
+                let _ = f.sync_data();
             }
             let max_id = reqs.last().unwrap().id;
             if let Ok(conn) = self.scratch_conn.lock() {
@@ -543,7 +537,9 @@ impl TelemetryStore {
                     params![max_id],
                 );
                 let _ = conn.execute(
-                    "DELETE FROM request_logs WHERE flushed = 1 AND id NOT IN (SELECT id FROM request_logs ORDER BY id DESC LIMIT 10000)",
+                    "DELETE FROM request_logs WHERE flushed = 1 AND id <= (
+                        SELECT id FROM request_logs ORDER BY id DESC LIMIT 1 OFFSET 10000
+                     )",
                     [],
                 );
             }
@@ -567,6 +563,7 @@ impl TelemetryStore {
                         writeln!(f, "{line}").map_err(|e| e.to_string())?;
                     }
                 }
+                let _ = f.sync_data();
             }
             let max_id = audits.last().unwrap().id;
             if let Ok(conn) = self.scratch_conn.lock() {
@@ -574,16 +571,20 @@ impl TelemetryStore {
                     "UPDATE audit_logs SET flushed = 1 WHERE id <= ?1",
                     params![max_id],
                 );
-                // Prune flushed audits on tmpfs so /scratch never fills up
                 let _ = conn.execute(
-                    "DELETE FROM audit_logs WHERE flushed = 1 AND id NOT IN (SELECT id FROM audit_logs ORDER BY id DESC LIMIT 5000)",
+                    "DELETE FROM audit_logs WHERE flushed = 1 AND id <= (
+                        SELECT id FROM audit_logs ORDER BY id DESC LIMIT 1 OFFSET 5000
+                     )",
                     [],
                 );
             }
         }
 
-        // Streaming zstd compression for .jsonl files older than archive_after_days
-        let cutoff = now - ChronoDuration::days(archive_after_days as i64);
+        // Atomic streaming zstd compression for .jsonl files older than archive_after_days
+        let safe_days = archive_after_days.clamp(MIN_ARCHIVE_DAYS, MAX_ARCHIVE_DAYS);
+        let cutoff = now
+            - ChronoDuration::try_days(safe_days as i64)
+                .unwrap_or_else(|| ChronoDuration::days(30));
         let mut archived_files = 0usize;
         if let Ok(entries) = std::fs::read_dir(&self.log_dir) {
             for entry in entries.flatten() {
@@ -596,8 +597,8 @@ impl TelemetryStore {
                 let mod_dt: DateTime<Utc> = modified.into();
                 if mod_dt < cutoff {
                     if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
-                        let out_path = self.archive_dir.join(format!("{fname}.zst"));
-                        if compress_file_streaming(&path, &out_path).is_ok() {
+                        let out_path = unique_archive_path(&self.archive_dir, fname, now.timestamp());
+                        if compress_file_streaming_atomic(&path, &out_path).is_ok() {
                             let _ = std::fs::remove_file(&path);
                             archived_files += 1;
                         }
@@ -715,7 +716,85 @@ impl TelemetryStore {
             self.last_flush_unix.load(Ordering::Relaxed)
         ));
 
+        out.push_str("# HELP uem_telemetry_dropped_writes_total Dropped async scratch writes when queue is full\n");
+        out.push_str("# TYPE uem_telemetry_dropped_writes_total counter\n");
+        out.push_str(&format!(
+            "uem_telemetry_dropped_writes_total {}\n",
+            self.dropped_writes.load(Ordering::Relaxed)
+        ));
+
         out
+    }
+}
+
+fn write_request_row(
+    conn: &Connection,
+    entry: &RequestLogEntry,
+    body: Option<&BodyCapture>,
+    max_bodies: i64,
+) {
+    let _ = conn.execute(
+        "INSERT OR REPLACE INTO request_logs
+         (ts, request_id, client_name, endpoint, requested_model, backend_id, upstream_model, voice_in, voice_out, stream, status, ttft_ms, total_ms, prompt_tokens, completion_tokens, error, has_body, flushed)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 0)",
+        params![
+            entry.ts,
+            entry.request_id,
+            entry.client_name,
+            entry.endpoint,
+            entry.requested_model,
+            entry.backend_id,
+            entry.upstream_model,
+            entry.voice_in,
+            entry.voice_out,
+            entry.stream as i64,
+            entry.status as i64,
+            entry.ttft_ms.map(|v| v as i64),
+            entry.total_ms as i64,
+            entry.prompt_tokens.map(|v| v as i64),
+            entry.completion_tokens.map(|v| v as i64),
+            entry.error,
+            body.is_some() as i64,
+        ],
+    );
+
+    if let Some(b) = body {
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO body_captures
+             (request_id, ts, client_name, endpoint, requested_model, upstream_model, raw_request, rewritten_request, raw_response, status, ttft_ms, total_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                b.request_id,
+                b.ts,
+                b.client_name,
+                b.endpoint,
+                b.requested_model,
+                b.upstream_model,
+                b.raw_request,
+                b.rewritten_request,
+                b.raw_response,
+                b.status as i64,
+                b.ttft_ms.map(|v| v as i64),
+                b.total_ms as i64,
+            ],
+        );
+        // Indexed O(log N) eviction instead of correlated NOT IN subquery
+        if let Ok(cutoff_id) = conn.query_row(
+            "SELECT id FROM body_captures ORDER BY id DESC LIMIT 1 OFFSET ?1",
+            params![max_bodies],
+            |r| r.get::<_, i64>(0),
+        ) {
+            let _ = conn.execute(
+                "UPDATE request_logs SET has_body = 0 WHERE request_id IN (
+                    SELECT request_id FROM body_captures WHERE id <= ?1
+                 )",
+                params![cutoff_id],
+            );
+            let _ = conn.execute(
+                "DELETE FROM body_captures WHERE id <= ?1",
+                params![cutoff_id],
+            );
+        }
     }
 }
 
@@ -727,13 +806,37 @@ fn date_bucket(ts: &str, fallback: &str) -> String {
     }
 }
 
-fn compress_file_streaming(src: &Path, dst: &Path) -> std::io::Result<()> {
-    let mut input = File::open(src)?;
-    let output = File::create(dst)?;
-    let mut encoder = zstd::stream::Encoder::new(output, 3)?;
-    std::io::copy(&mut input, &mut encoder)?;
-    encoder.finish()?;
-    Ok(())
+fn unique_archive_path(archive_dir: &Path, fname: &str, now_unix: i64) -> PathBuf {
+    let base = archive_dir.join(format!("{fname}.zst"));
+    if !base.exists() {
+        return base;
+    }
+    let stem = fname.strip_suffix(".jsonl").unwrap_or(fname);
+    let mut candidate = archive_dir.join(format!("{stem}-{now_unix}.jsonl.zst"));
+    let mut n = 1u32;
+    while candidate.exists() {
+        candidate = archive_dir.join(format!("{stem}-{now_unix}-{n}.jsonl.zst"));
+        n += 1;
+    }
+    candidate
+}
+
+fn compress_file_streaming_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let tmp = dst.with_extension("zst.tmp");
+    let res = (|| -> std::io::Result<()> {
+        let mut input = File::open(src)?;
+        let output = File::create(&tmp)?;
+        let mut encoder = zstd::stream::Encoder::new(output, 3)?;
+        std::io::copy(&mut input, &mut encoder)?;
+        let file = encoder.finish()?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, dst)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 fn esc(s: &str) -> String {
@@ -784,11 +887,28 @@ mod tests {
         assert_eq!(rep.flushed_requests, 1);
         assert!(logs.join("requests-2026-12-08.jsonl").exists());
 
+        // Extreme archive_after_days must never panic or wrap
+        let rep2 = store.flush_and_archive(u64::MAX).unwrap();
+        assert_eq!(rep2.archived_files, 0);
+
         let prom = store.render_prometheus();
         assert!(prom.contains("uem_requests_total"));
         assert!(prom.contains("uem_model_context_tokens"));
         assert!(prom.contains("262144"));
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unique_archive_avoids_overwrite() {
+        let base = std::env::temp_dir().join(format!("uem-arch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let p1 = unique_archive_path(&base, "requests-2026-01-01.jsonl", 1700000000);
+        assert!(p1.ends_with("requests-2026-01-01.jsonl.zst"));
+        std::fs::write(&p1, b"existing").unwrap();
+        let p2 = unique_archive_path(&base, "requests-2026-01-01.jsonl", 1700000000);
+        assert_ne!(p1, p2);
+        assert!(p2.ends_with("requests-2026-01-01-1700000000.jsonl.zst"));
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -1,5 +1,5 @@
 use crate::auth::extract_bearer;
-use crate::db::{ClientProfile, ConfigDb};
+use crate::db::{Backend, ClientProfile, ConfigDb, ConfigSnapshot};
 use crate::discovery::build_enriched_model_json;
 use crate::telemetry::{BodyCapture, RequestLogEntry, TelemetryStore};
 use crate::traits::{
@@ -22,11 +22,12 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use uuid::Uuid;
 
 const MAX_CAPTURE_BYTES: usize = 512 * 1024;
 const MAX_SSE_LINE_BYTES: usize = 64 * 1024;
+const VIRTUAL_ADMIN_CLIENT_ID: &str = "__uem_admin__";
 
 pub struct AppState {
     pub config: crate::config::RuntimeConfig,
@@ -36,120 +37,163 @@ pub struct AppState {
     pub router: Arc<dyn RouteResolver>,
     pub interceptor: Arc<dyn TrafficInterceptor>,
     pub settings_notify: Arc<Notify>,
+    pub login_semaphore: Arc<Semaphore>,
 }
 
-/// v1 strict deterministic router operating entirely on the lock-free `ArcSwap` snapshot.
+/// v1 strict deterministic router operating entirely on the lock-free pre-indexed `ArcSwap` snapshot.
 pub struct DeterministicRouteResolver {
     pub db: ConfigDb,
+}
+
+fn find_enabled_backend<'a>(snap: &'a ConfigSnapshot, id: &str) -> Option<&'a Backend> {
+    let &idx = snap.backends_by_id.get(id)?;
+    let b = snap.backends.get(idx)?;
+    if b.enabled {
+        Some(b)
+    } else {
+        None
+    }
+}
+
+/// Deterministic tie-breaker for duplicate `upstream_id`s across backends:
+/// prefers the first enabled & healthy backend, falling back to the first enabled backend.
+fn find_discovered_for_upstream<'a>(
+    snap: &'a ConfigSnapshot,
+    upstream_id: &str,
+) -> Option<(&'a Backend, &'a crate::db::DiscoveredModel)> {
+    let indices = snap.discovered_by_upstream.get(upstream_id)?;
+    let mut fallback = None;
+    for &idx in indices {
+        let dm = &snap.discovered_models[idx];
+        if let Some(b) = find_enabled_backend(snap, &dm.backend_id) {
+            if b.healthy {
+                return Some((b, dm));
+            }
+            if fallback.is_none() {
+                fallback = Some((b, dm));
+            }
+        }
+    }
+    fallback
 }
 
 #[async_trait]
 impl RouteResolver for DeterministicRouteResolver {
     async fn resolve(&self, ctx: &RouteRequestContext) -> Result<RouteDecision, RouteError> {
         let snap = self.db.snapshot();
-        let enabled_backends: HashMap<&str, &crate::db::Backend> = snap
-            .backends
-            .iter()
-            .filter(|b| b.enabled)
-            .map(|b| (b.id.as_str(), b))
-            .collect();
 
-        let client = snap
-            .clients
-            .iter()
-            .find(|c| c.id == ctx.client_id && c.enabled)
-            .ok_or_else(|| RouteError::Forbidden("unknown or disabled client profile".into()))?;
+        let (client_allow_all, client_default_params, client_name) =
+            if ctx.client_id == VIRTUAL_ADMIN_CLIENT_ID {
+                (true, json!({}), ctx.client_name.as_str())
+            } else {
+                let c = snap
+                    .clients_by_id
+                    .get(&ctx.client_id)
+                    .and_then(|&i| snap.clients.get(i))
+                    .filter(|c| c.enabled)
+                    .ok_or_else(|| {
+                        RouteError::Forbidden("unknown or disabled client profile".into())
+                    })?;
+                (c.allow_all_models, c.default_params.clone(), c.name.as_str())
+            };
 
         let exposure = snap
-            .exposures
-            .iter()
-            .find(|e| e.enabled && e.client_id == client.id && e.model_name == ctx.requested_model);
+            .exposures_by_client_model
+            .get(&(ctx.client_id.clone(), ctx.requested_model.clone()))
+            .and_then(|&i| snap.exposures.get(i));
 
-        if !client.allow_all_models && exposure.is_none() {
+        if !client_allow_all && exposure.is_none() {
             return Err(RouteError::Forbidden(format!(
                 "model '{}' is not exposed to client '{}'",
-                ctx.requested_model, client.name
+                ctx.requested_model, client_name
             )));
         }
 
+        let matched_alias = snap
+            .model_aliases_by_name
+            .get(&ctx.requested_model)
+            .and_then(|&i| snap.model_aliases.get(i));
+
         let matched_voice_alias = ctx.requested_voice.as_ref().and_then(|v| {
-            snap.voice_aliases
-                .iter()
-                .find(|va| va.enabled && va.alias_name == *v && enabled_backends.contains_key(va.backend_id.as_str()))
+            snap.voice_aliases_by_name
+                .get(v)
+                .and_then(|&i| snap.voice_aliases.get(i))
+                .filter(|va| find_enabled_backend(&snap, &va.backend_id).is_some())
         });
 
-        let mut merged_params = client.default_params.clone();
-
-        // For /v1/audio/speech, if a voice alias explicitly pins a backend/model, honor it first
-        let (backend_id, upstream_model) = if ctx.endpoint == "/v1/audio/speech"
-            && matched_voice_alias.is_some()
-        {
-            let va = matched_voice_alias.unwrap();
-            if let Some(ex) = exposure {
-                merge_json_obj(&mut merged_params, &ex.param_overrides);
-            }
-            let um = va
-                .upstream_model
-                .clone()
-                .unwrap_or_else(|| ctx.requested_model.clone());
-            (va.backend_id.clone(), um)
-        } else if let Some(ex) = exposure {
-            merge_json_obj(&mut merged_params, &ex.param_overrides);
-            if let (Some(bid), Some(um)) = (&ex.backend_id, &ex.upstream_model) {
-                (bid.clone(), um.clone())
-            } else if let Some(a) = snap
-                .model_aliases
-                .iter()
-                .find(|a| a.enabled && a.alias_name == ctx.requested_model)
-            {
+        // Strict precedence merge (lowest -> highest): client defaults -> model alias -> client exposure
+        let mut merged_params = client_default_params;
+        let uses_alias_params = match exposure {
+            Some(ex) => !(ex.backend_id.is_some() && ex.upstream_model.is_some()),
+            None => true,
+        };
+        if uses_alias_params {
+            if let Some(a) = matched_alias {
                 merge_json_obj(&mut merged_params, &a.default_params);
-                merge_json_obj(&mut merged_params, &ex.param_overrides);
-                (a.backend_id.clone(), a.upstream_model.clone())
-            } else if let Some(d) = snap.discovered_models.iter().find(|d| {
-                d.upstream_id == ctx.requested_model
-                    && enabled_backends.contains_key(d.backend_id.as_str())
-            }) {
-                (d.backend_id.clone(), d.upstream_id.clone())
+            }
+        }
+        if let Some(ex) = exposure {
+            merge_json_obj(&mut merged_params, &ex.param_overrides);
+        }
+
+        // First resolve the model's natural target (exposure -> alias -> discovered)
+        let model_target: Option<(String, String)> = if let Some(ex) = exposure {
+            if let (Some(bid), Some(um)) = (&ex.backend_id, &ex.upstream_model) {
+                Some((bid.clone(), um.clone()))
+            } else if let Some(a) = matched_alias {
+                Some((a.backend_id.clone(), a.upstream_model.clone()))
+            } else {
+                find_discovered_for_upstream(&snap, &ctx.requested_model)
+                    .map(|(b, d)| (b.id.clone(), d.upstream_id.clone()))
+            }
+        } else if let Some(a) = matched_alias {
+            Some((a.backend_id.clone(), a.upstream_model.clone()))
+        } else {
+            find_discovered_for_upstream(&snap, &ctx.requested_model)
+                .map(|(b, d)| (b.id.clone(), d.upstream_id.clone()))
+        };
+
+        // For /v1/audio/speech, honor voice alias backend pinning while respecting client isolation & model aliasing
+        let (backend_id, upstream_model) = if ctx.endpoint == "/v1/audio/speech" {
+            if let Some(va) = matched_voice_alias {
+                if !client_allow_all {
+                    let allowed_for_voice = model_target
+                        .as_ref()
+                        .map(|(bid, _)| bid == &va.backend_id)
+                        .unwrap_or(false);
+                    if !allowed_for_voice {
+                        return Err(RouteError::Forbidden(format!(
+                            "voice alias '{}' targets a backend not exposed to client '{}'",
+                            va.alias_name, client_name
+                        )));
+                    }
+                }
+                let um = va
+                    .upstream_model
+                    .clone()
+                    .or_else(|| model_target.as_ref().map(|(_, m)| m.clone()))
+                    .unwrap_or_else(|| ctx.requested_model.clone());
+                (va.backend_id.clone(), um)
+            } else if let Some((bid, um)) = model_target {
+                (bid, um)
             } else {
                 return Err(RouteError::NotFound(format!(
                     "model '{}' not found on any enabled backend",
                     ctx.requested_model
                 )));
             }
-        } else if let Some(a) = snap
-            .model_aliases
-            .iter()
-            .find(|a| a.enabled && a.alias_name == ctx.requested_model)
-        {
-            merge_json_obj(&mut merged_params, &a.default_params);
-            (a.backend_id.clone(), a.upstream_model.clone())
-        } else if let Some(va) = matched_voice_alias {
-            let um = va
-                .upstream_model
-                .clone()
-                .unwrap_or_else(|| ctx.requested_model.clone());
-            (va.backend_id.clone(), um)
-        } else if let Some(d) = snap.discovered_models.iter().find(|d| {
-            d.upstream_id == ctx.requested_model
-                && enabled_backends.contains_key(d.backend_id.as_str())
-        }) {
-            (d.backend_id.clone(), d.upstream_id.clone())
+        } else if let Some((bid, um)) = model_target {
+            (bid, um)
         } else {
             return Err(RouteError::NotFound(format!(
-                "model '{}' not found",
+                "model '{}' not found on any enabled backend",
                 ctx.requested_model
             )));
         };
 
-        let backend = enabled_backends
-            .get(backend_id.as_str())
-            .copied()
-            .ok_or_else(|| {
-                RouteError::BackendOffline(format!(
-                    "backend '{}' is disabled or missing",
-                    backend_id
-                ))
-            })?;
+        let backend = find_enabled_backend(&snap, &backend_id).ok_or_else(|| {
+            RouteError::BackendOffline(format!("backend '{}' is disabled or missing", backend_id))
+        })?;
 
         let upstream_voice = matched_voice_alias
             .map(|va| va.upstream_voice.clone())
@@ -168,11 +212,30 @@ impl RouteResolver for DeterministicRouteResolver {
     }
 }
 
+/// Merges `src` into `dst` while resolving `!key` vs `key` conflicts in favor of `src`.
 fn merge_json_obj(dst: &mut Value, src: &Value) {
     if let (Some(d), Some(s)) = (dst.as_object_mut(), src.as_object()) {
         for (k, v) in s {
+            if let Some(plain) = k.strip_prefix('!') {
+                d.remove(plain);
+            } else {
+                d.remove(&format!("!{k}"));
+            }
             d.insert(k.clone(), v.clone());
         }
+    }
+}
+
+fn virtual_admin_client() -> ClientProfile {
+    ClientProfile {
+        id: VIRTUAL_ADMIN_CLIENT_ID.to_string(),
+        name: "admin".to_string(),
+        description: Some("Virtual admin profile".to_string()),
+        allow_all_models: true,
+        capture_bodies: false,
+        default_params: json!({}),
+        enabled: true,
+        created_at: String::new(),
     }
 }
 
@@ -182,7 +245,7 @@ fn resolve_client(state: &AppState, headers: &HeaderMap) -> Result<ClientProfile
     if let Some(token) = extract_bearer(headers) {
         if let Some(key) = state.db.authenticate_key(&token) {
             if let Some(cid) = key.client_id {
-                if let Some(cp) = snap.clients.iter().find(|c| c.id == cid) {
+                if let Some(cp) = snap.clients_by_id.get(&cid).and_then(|&i| snap.clients.get(i)) {
                     if cp.enabled {
                         return Ok(cp.clone());
                     }
@@ -193,6 +256,14 @@ fn resolve_client(state: &AppState, headers: &HeaderMap) -> Result<ClientProfile
                 if let Some(cp) = snap.clients.iter().find(|c| c.name == "default" && c.enabled) {
                     return Ok(cp.clone());
                 }
+                if let Some(cp) = snap
+                    .clients
+                    .iter()
+                    .find(|c| c.enabled && c.allow_all_models)
+                {
+                    return Ok(cp.clone());
+                }
+                return Ok(virtual_admin_client());
             }
         }
         return Err(json_err(StatusCode::UNAUTHORIZED, "invalid API key"));
@@ -216,6 +287,62 @@ fn json_err(status: StatusCode, msg: &str) -> Response {
         Json(json!({ "error": { "message": msg, "type": "uem_error" } })),
     )
         .into_response()
+}
+
+fn extract_headers_map(headers: &HeaderMap) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for (k, v) in headers.iter() {
+        let name = k.as_str().to_lowercase();
+        if name == "authorization" || name == "cookie" {
+            continue;
+        }
+        if let Ok(val) = v.to_str() {
+            map.insert(name, val.to_string());
+        }
+    }
+    map
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_error_telemetry(
+    telemetry: &TelemetryStore,
+    ts: String,
+    req_id: String,
+    client_name: String,
+    endpoint: &str,
+    requested_model: String,
+    backend_name: String,
+    upstream_model: String,
+    voice_in: Option<String>,
+    voice_out: Option<String>,
+    stream: bool,
+    status: StatusCode,
+    total_ms: u64,
+    error_msg: String,
+) {
+    telemetry.record_request(
+        &RequestLogEntry {
+            id: 0,
+            ts,
+            request_id: req_id,
+            client_name,
+            endpoint: endpoint.to_string(),
+            requested_model,
+            backend_id: backend_name,
+            upstream_model,
+            voice_in,
+            voice_out,
+            stream,
+            status: status.as_u16(),
+            ttft_ms: None,
+            total_ms,
+            prompt_tokens: None,
+            completion_tokens: None,
+            error: Some(error_msg),
+            has_body: false,
+        },
+        None,
+    );
 }
 
 fn truncate_str(s: &str, max_bytes: usize) -> String {
@@ -319,9 +446,9 @@ pub async fn handle_list_models(
         .filter(|e| e.enabled && e.client_id == client.id)
     {
         let alias = snap
-            .model_aliases
-            .iter()
-            .find(|a| a.enabled && a.alias_name == ex.model_name);
+            .model_aliases_by_name
+            .get(&ex.model_name)
+            .and_then(|&i| snap.model_aliases.get(i));
         let disc = snap.discovered_models.iter().find(|d| {
             if !enabled_backends.contains_key(d.backend_id.as_str()) {
                 return false;
@@ -374,7 +501,9 @@ pub async fn handle_list_models(
                 .discovered_models
                 .iter()
                 .find(|d| d.backend_id == a.backend_id && d.upstream_id == a.upstream_model);
-            let ctx = a.context_override.or_else(|| disc.and_then(|d| d.context_length));
+            let ctx = a
+                .context_override
+                .or_else(|| disc.and_then(|d| d.context_length));
             let owner = enabled_backends
                 .get(a.backend_id.as_str())
                 .copied()
@@ -415,6 +544,7 @@ pub async fn handle_list_models(
                 .copied()
                 .unwrap_or("uem");
             let (in_m, out_m) = match d.modality.as_str() {
+                "embedding" => (vec!["text".into()], vec!["text".into()]),
                 "image" => (vec!["text".into(), "image".into()], vec!["image".into()]),
                 "video" => (vec!["text".into(), "image".into()], vec!["video".into()]),
                 "tts" => (vec!["text".into()], vec!["audio".into()]),
@@ -452,11 +582,10 @@ pub async fn handle_list_voices(
     let enabled_tts_ids: HashSet<&str> = snap
         .backends
         .iter()
-        .filter(|b| b.enabled && b.kind == "tts")
+        .filter(|b| b.enabled && (b.kind == "tts" || b.kind == "generic"))
         .map(|b| b.id.as_str())
         .collect();
 
-    // If client restricts models, collect the backend IDs of its exposed TTS models
     let allowed_backend_ids: Option<HashSet<&str>> = if client.allow_all_models {
         None
     } else {
@@ -471,19 +600,17 @@ pub async fn handle_list_voices(
                     set.insert(bid.as_str());
                 }
             } else if let Some(a) = snap
-                .model_aliases
-                .iter()
-                .find(|a| a.enabled && a.alias_name == ex.model_name)
+                .model_aliases_by_name
+                .get(&ex.model_name)
+                .and_then(|&i| snap.model_aliases.get(i))
             {
                 if enabled_tts_ids.contains(a.backend_id.as_str()) {
                     set.insert(a.backend_id.as_str());
                 }
-            } else if let Some(d) = snap
-                .discovered_models
-                .iter()
-                .find(|d| d.upstream_id == ex.model_name && enabled_tts_ids.contains(d.backend_id.as_str()))
-            {
-                set.insert(d.backend_id.as_str());
+            } else if let Some((b, _)) = find_discovered_for_upstream(&snap, &ex.model_name) {
+                if enabled_tts_ids.contains(b.id.as_str()) {
+                    set.insert(b.id.as_str());
+                }
             }
         }
         Some(set)
@@ -584,7 +711,10 @@ pub async fn proxy_json_endpoint(
         .unwrap_or("")
         .to_string();
     if requested_model.is_empty() {
-        return json_err(StatusCode::BAD_REQUEST, "missing 'model' field in request body");
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "missing 'model' field in request body",
+        );
     }
 
     let requested_voice = payload
@@ -599,13 +729,16 @@ pub async fn proxy_json_endpoint(
     let capture_enabled =
         client.capture_bodies || state.db.snapshot().settings.global_capture_bodies;
     let raw_req_str = if capture_enabled {
-        truncate_str(&serde_json::to_string(&payload).unwrap_or_default(), MAX_CAPTURE_BYTES)
+        truncate_str(
+            &serde_json::to_string(&payload).unwrap_or_default(),
+            MAX_CAPTURE_BYTES,
+        )
     } else {
         String::new()
     };
 
-    // Always pass payload_preview into RouteRequestContext so future decision-model routers
-    // work even when body capture is disabled.
+    // Only clone payload/headers when an active decision-model router or safety interceptor opts in
+    let needs_preview = state.router.needs_payload_preview() || state.interceptor.needs_body();
     let rctx = RouteRequestContext {
         request_id: req_id.clone(),
         client_id: client.id.clone(),
@@ -613,15 +746,45 @@ pub async fn proxy_json_endpoint(
         endpoint: endpoint_path.to_string(),
         requested_model: requested_model.clone(),
         requested_voice: requested_voice.clone(),
-        payload_preview: Some(payload.clone()),
+        headers: if needs_preview {
+            extract_headers_map(&headers)
+        } else {
+            HashMap::new()
+        },
+        payload_preview: if needs_preview {
+            Some(payload.clone())
+        } else {
+            None
+        },
     };
 
     let decision = match state.router.resolve(&rctx).await {
         Ok(d) => d,
-        Err(RouteError::NotFound(m)) => return json_err(StatusCode::NOT_FOUND, &m),
-        Err(RouteError::Forbidden(m)) => return json_err(StatusCode::FORBIDDEN, &m),
-        Err(RouteError::BackendOffline(m)) => return json_err(StatusCode::BAD_GATEWAY, &m),
-        Err(RouteError::Internal(m)) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, &m),
+        Err(e) => {
+            let (st, msg) = match e {
+                RouteError::NotFound(m) => (StatusCode::NOT_FOUND, m),
+                RouteError::Forbidden(m) => (StatusCode::FORBIDDEN, m),
+                RouteError::BackendOffline(m) => (StatusCode::BAD_GATEWAY, m),
+                RouteError::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, m),
+            };
+            record_error_telemetry(
+                &state.telemetry,
+                ts,
+                req_id,
+                client.name,
+                endpoint_path,
+                requested_model,
+                "unrouted".into(),
+                String::new(),
+                requested_voice,
+                None,
+                is_stream,
+                st,
+                start.elapsed().as_millis() as u64,
+                msg.clone(),
+            );
+            return json_err(st, &msg);
+        }
     };
 
     match state
@@ -633,6 +796,22 @@ pub async fn proxy_json_endpoint(
         InterceptAction::Allow(None) => {}
         InterceptAction::Block { status, reason } => {
             let st = StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN);
+            record_error_telemetry(
+                &state.telemetry,
+                ts,
+                req_id,
+                client.name,
+                endpoint_path,
+                requested_model,
+                decision.backend_name,
+                decision.upstream_model,
+                requested_voice,
+                decision.upstream_voice,
+                is_stream,
+                st,
+                start.elapsed().as_millis() as u64,
+                format!("blocked: {reason}"),
+            );
             return json_err(st, &reason);
         }
     }
@@ -654,7 +833,10 @@ pub async fn proxy_json_endpoint(
     }
 
     let rewritten_req_str = if capture_enabled {
-        truncate_str(&serde_json::to_string(&payload).unwrap_or_default(), MAX_CAPTURE_BYTES)
+        truncate_str(
+            &serde_json::to_string(&payload).unwrap_or_default(),
+            MAX_CAPTURE_BYTES,
+        )
     } else {
         String::new()
     };
@@ -675,29 +857,21 @@ pub async fn proxy_json_endpoint(
         Ok(r) => r,
         Err(e) => {
             let err_msg = format!("upstream error: {e}");
-            let total_ms = start.elapsed().as_millis() as u64;
-            state.telemetry.record_request(
-                &RequestLogEntry {
-                    id: 0,
-                    ts,
-                    request_id: req_id,
-                    client_name: client.name,
-                    endpoint: endpoint_path.to_string(),
-                    requested_model,
-                    backend_id: decision.backend_name,
-                    upstream_model: decision.upstream_model,
-                    voice_in: requested_voice,
-                    voice_out: decision.upstream_voice,
-                    stream: is_stream,
-                    status: 502,
-                    ttft_ms: None,
-                    total_ms,
-                    prompt_tokens: None,
-                    completion_tokens: None,
-                    error: Some(err_msg.clone()),
-                    has_body: false,
-                },
-                None,
+            record_error_telemetry(
+                &state.telemetry,
+                ts,
+                req_id,
+                client.name,
+                endpoint_path,
+                requested_model,
+                decision.backend_name,
+                decision.upstream_model,
+                requested_voice,
+                decision.upstream_voice,
+                is_stream,
+                StatusCode::BAD_GATEWAY,
+                start.elapsed().as_millis() as u64,
+                err_msg.clone(),
             );
             return json_err(StatusCode::BAD_GATEWAY, &err_msg);
         }
@@ -722,6 +896,7 @@ pub async fn proxy_json_endpoint(
         let state_bg = state.clone();
         let endpoint_owned = endpoint_path.to_string();
         let ct_owned = content_type.clone();
+        let needs_post_body = state.interceptor.needs_body();
 
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
         tokio::spawn(async move {
@@ -729,6 +904,7 @@ pub async fn proxy_json_endpoint(
             let mut captured_resp = Vec::<u8>::new();
             let mut total_bytes: usize = 0;
             let mut sse_parser = SseUsageParser::default();
+            let mut stream_err: Option<String> = None;
 
             while let Some(chunk_res) = upstream_stream.next().await {
                 match chunk_res {
@@ -739,8 +915,11 @@ pub async fn proxy_json_endpoint(
                         total_bytes += chunk.len();
                         if !is_binary {
                             sse_parser.feed(&chunk);
-                            if capture_enabled && captured_resp.len() < MAX_CAPTURE_BYTES {
-                                let take = (MAX_CAPTURE_BYTES - captured_resp.len()).min(chunk.len());
+                            if (capture_enabled || needs_post_body)
+                                && captured_resp.len() < MAX_CAPTURE_BYTES
+                            {
+                                let take =
+                                    (MAX_CAPTURE_BYTES - captured_resp.len()).min(chunk.len());
                                 captured_resp.extend_from_slice(&chunk[..take]);
                             }
                         }
@@ -749,6 +928,7 @@ pub async fn proxy_json_endpoint(
                         }
                     }
                     Err(e) => {
+                        stream_err = Some(format!("upstream stream error: {e}"));
                         let _ = tx
                             .send(Err(std::io::Error::new(std::io::ErrorKind::Other, e)))
                             .await;
@@ -759,7 +939,7 @@ pub async fn proxy_json_endpoint(
             sse_parser.finish();
 
             let total_ms = start.elapsed().as_millis() as u64;
-            let resp_text = if capture_enabled {
+            let resp_text = if capture_enabled || needs_post_body {
                 if is_binary {
                     format!("<binary {ct_owned}, {total_bytes} bytes>")
                 } else {
@@ -769,12 +949,18 @@ pub async fn proxy_json_endpoint(
                 String::new()
             };
 
+            let logged_status = if stream_err.is_some() && total_bytes == 0 {
+                502
+            } else {
+                status_u16
+            };
+
             state_bg
                 .interceptor
                 .post_response(
                     &rctx,
                     &decision,
-                    status_u16,
+                    logged_status,
                     if !resp_text.is_empty() {
                         Some(&resp_text)
                     } else {
@@ -794,13 +980,21 @@ pub async fn proxy_json_endpoint(
                     raw_request: raw_req_str,
                     rewritten_request: rewritten_req_str,
                     raw_response: resp_text,
-                    status: status_u16,
+                    status: logged_status,
                     ttft_ms,
                     total_ms,
                 })
             } else {
                 None
             };
+
+            let final_error = stream_err.or_else(|| {
+                if status_u16 >= 400 {
+                    Some(format!("HTTP {status_u16}"))
+                } else {
+                    None
+                }
+            });
 
             state_bg.telemetry.record_request(
                 &RequestLogEntry {
@@ -815,16 +1009,12 @@ pub async fn proxy_json_endpoint(
                     voice_in: requested_voice,
                     voice_out: decision.upstream_voice,
                     stream: is_stream,
-                    status: status_u16,
+                    status: logged_status,
                     ttft_ms,
                     total_ms,
                     prompt_tokens: sse_parser.prompt_tokens,
                     completion_tokens: sse_parser.completion_tokens,
-                    error: if status_u16 >= 400 {
-                        Some(format!("HTTP {status_u16}"))
-                    } else {
-                        None
-                    },
+                    error: final_error,
                     has_body: body_cap.is_some(),
                 },
                 body_cap,
@@ -838,33 +1028,63 @@ pub async fn proxy_json_endpoint(
         return resp;
     }
 
-    // Non-streaming JSON response (fail with 502 on read error instead of empty 200 OK)
+    // Non-streaming JSON response (fail with 502 on read error + record telemetry)
     let bytes = match upstream_resp.bytes().await {
         Ok(b) => b,
-        Err(e) => return json_err(StatusCode::BAD_GATEWAY, &format!("upstream read error: {e}")),
+        Err(e) => {
+            let msg = format!("upstream read error: {e}");
+            record_error_telemetry(
+                &state.telemetry,
+                ts,
+                req_id,
+                client.name,
+                endpoint_path,
+                requested_model,
+                decision.backend_name,
+                decision.upstream_model,
+                requested_voice,
+                decision.upstream_voice,
+                false,
+                StatusCode::BAD_GATEWAY,
+                start.elapsed().as_millis() as u64,
+                msg.clone(),
+            );
+            return json_err(StatusCode::BAD_GATEWAY, &msg);
+        }
     };
     let total_ms = start.elapsed().as_millis() as u64;
-    let resp_str = String::from_utf8_lossy(&bytes).to_string();
+    let resp_str = String::from_utf8_lossy(&bytes);
 
-    // Record video job ownership on POST /v1/videos/generations
-    if endpoint_path == "/v1/videos/generations" && status_u16 < 400 {
-        if let Ok(v) = serde_json::from_str::<Value>(&resp_str) {
+    // Single JSON parse only when needed (video job registration or usage extraction)
+    let is_video_create = endpoint_path == "/v1/videos/generations" && status_u16 < 400;
+    let parsed_json = if is_video_create || resp_str.contains("\"usage\"") {
+        serde_json::from_str::<Value>(&resp_str).ok()
+    } else {
+        None
+    };
+
+    if is_video_create {
+        if let Some(ref v) = parsed_json {
             if let Some(jid) = v
                 .get("id")
                 .or_else(|| v.get("job_id"))
                 .and_then(|x| x.as_str())
             {
                 if is_valid_job_id(jid) {
-                    state
-                        .telemetry
-                        .record_video_job(jid, &decision.backend_id, &client.id);
+                    let db_c = state.db.clone();
+                    let jid_owned = jid.to_string();
+                    let bid = decision.backend_id.clone();
+                    let cid = client.id.clone();
+                    tokio::task::spawn_blocking(move || {
+                        db_c.record_video_job(&jid_owned, &bid, &cid);
+                    });
                 }
             }
         }
     }
 
-    let (prompt_tokens, completion_tokens) = serde_json::from_str::<Value>(&resp_str)
-        .ok()
+    let (prompt_tokens, completion_tokens) = parsed_json
+        .as_ref()
         .and_then(|v| {
             v.get("usage").map(|u| {
                 (
@@ -875,10 +1095,24 @@ pub async fn proxy_json_endpoint(
         })
         .unwrap_or((None, None));
 
-    let resp_capped = truncate_str(&resp_str, MAX_CAPTURE_BYTES);
+    let resp_capped = if capture_enabled || state.interceptor.needs_body() {
+        truncate_str(&resp_str, MAX_CAPTURE_BYTES)
+    } else {
+        String::new()
+    };
+
     state
         .interceptor
-        .post_response(&rctx, &decision, status_u16, Some(&resp_capped))
+        .post_response(
+            &rctx,
+            &decision,
+            status_u16,
+            if !resp_capped.is_empty() {
+                Some(&resp_capped)
+            } else {
+                None
+            },
+        )
         .await;
 
     let body_cap = if capture_enabled {
@@ -934,7 +1168,7 @@ pub async fn proxy_json_endpoint(
     resp
 }
 
-/// Multipart proxy for `/v1/audio/transcriptions` and `/v1/images/edits`.
+/// Multipart proxy for `/v1/audio/transcriptions` and `/v1/images/edits` with `!key` force overrides and streamed responses.
 pub async fn proxy_multipart_endpoint(
     state: Arc<AppState>,
     headers: HeaderMap,
@@ -986,9 +1220,13 @@ pub async fn proxy_multipart_endpoint(
     }
 
     if requested_model.is_empty() {
-        return json_err(StatusCode::BAD_REQUEST, "missing 'model' field in multipart form");
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "missing 'model' field in multipart form",
+        );
     }
 
+    let needs_preview = state.router.needs_payload_preview() || state.interceptor.needs_body();
     let rctx = RouteRequestContext {
         request_id: req_id.clone(),
         client_id: client.id.clone(),
@@ -996,24 +1234,90 @@ pub async fn proxy_multipart_endpoint(
         endpoint: endpoint_path.to_string(),
         requested_model: requested_model.clone(),
         requested_voice: None,
+        headers: if needs_preview {
+            extract_headers_map(&headers)
+        } else {
+            HashMap::new()
+        },
         payload_preview: Some(json!({ "model": requested_model, "multipart_fields": fields.len() })),
     };
 
-    let decision = match state.router.resolve(&rctx).await {
+    let mut decision = match state.router.resolve(&rctx).await {
         Ok(d) => d,
-        Err(RouteError::NotFound(m)) => return json_err(StatusCode::NOT_FOUND, &m),
-        Err(RouteError::Forbidden(m)) => return json_err(StatusCode::FORBIDDEN, &m),
-        Err(RouteError::BackendOffline(m)) => return json_err(StatusCode::BAD_GATEWAY, &m),
-        Err(RouteError::Internal(m)) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, &m),
+        Err(e) => {
+            let (st, msg) = match e {
+                RouteError::NotFound(m) => (StatusCode::NOT_FOUND, m),
+                RouteError::Forbidden(m) => (StatusCode::FORBIDDEN, m),
+                RouteError::BackendOffline(m) => (StatusCode::BAD_GATEWAY, m),
+                RouteError::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, m),
+            };
+            record_error_telemetry(
+                &state.telemetry,
+                ts,
+                req_id,
+                client.name,
+                endpoint_path,
+                requested_model,
+                "unrouted".into(),
+                String::new(),
+                None,
+                None,
+                false,
+                st,
+                start.elapsed().as_millis() as u64,
+                msg.clone(),
+            );
+            return json_err(st, &msg);
+        }
     };
 
-    if let InterceptAction::Block { status, reason } = state
+    match state
         .interceptor
         .pre_forward(&rctx, &decision, rctx.payload_preview.as_ref())
         .await
     {
-        let st = StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN);
-        return json_err(st, &reason);
+        InterceptAction::Allow(Some(modified)) => {
+            // Allow future interceptors to inject/force multipart scalar fields via Allow(Some(obj))
+            merge_json_obj(&mut decision.param_overrides, &modified);
+        }
+        InterceptAction::Allow(None) => {}
+        InterceptAction::Block { status, reason } => {
+            let st = StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN);
+            record_error_telemetry(
+                &state.telemetry,
+                ts,
+                req_id,
+                client.name,
+                endpoint_path,
+                requested_model,
+                decision.backend_name,
+                decision.upstream_model,
+                None,
+                None,
+                false,
+                st,
+                start.elapsed().as_millis() as u64,
+                format!("blocked: {reason}"),
+            );
+            return json_err(st, &reason);
+        }
+    }
+
+    // Collect forced (`!key`) overrides upfront so client-supplied scalar fields can be replaced cleanly
+    let mut forced_overrides: HashMap<String, String> = HashMap::new();
+    let mut default_overrides: HashMap<String, String> = HashMap::new();
+    if let Some(ov) = decision.param_overrides.as_object() {
+        for (k, v) in ov {
+            let s = match v {
+                Value::String(st) => st.clone(),
+                other => other.to_string(),
+            };
+            if let Some(force_key) = k.strip_prefix('!') {
+                forced_overrides.insert(force_key.to_string(), s);
+            } else {
+                default_overrides.insert(k.clone(), s);
+            }
+        }
     }
 
     let mut form = reqwest::multipart::Form::new();
@@ -1021,7 +1325,6 @@ pub async fn proxy_multipart_endpoint(
     let mut present_keys: HashSet<String> = HashSet::new();
 
     for (name, file_name, ct, data) in fields {
-        present_keys.insert(name.clone());
         let is_binary_part = file_name.is_some()
             || matches!(name.as_str(), "file" | "image" | "mask")
             || ct
@@ -1030,9 +1333,14 @@ pub async fn proxy_multipart_endpoint(
                 .unwrap_or(false);
 
         if name == "model" {
+            present_keys.insert(name);
             form = form.text("model", decision.upstream_model.clone());
             summary_parts.push(format!("model={}->{}", requested_model, decision.upstream_model));
+        } else if !is_binary_part && forced_overrides.contains_key(&name) {
+            // Skip client-supplied field; forced override will be appended below
+            continue;
         } else if is_binary_part {
+            present_keys.insert(name.clone());
             let len = data.len();
             let fname = file_name.unwrap_or_else(|| format!("{name}.bin"));
             let mut part = reqwest::multipart::Part::bytes(data).file_name(fname.clone());
@@ -1045,24 +1353,27 @@ pub async fn proxy_multipart_endpoint(
             form = form.part(name.clone(), part);
             summary_parts.push(format!("{name}=<file:{fname} {len}B>"));
         } else {
+            present_keys.insert(name.clone());
             let txt = String::from_utf8_lossy(&data).to_string();
             summary_parts.push(format!("{name}={txt}"));
             form = form.text(name, txt);
         }
     }
 
-    // Apply scalar default param overrides to multipart forms when not already set
-    if let Some(ov) = decision.param_overrides.as_object() {
-        for (k, v) in ov {
-            let key = k.strip_prefix('!').unwrap_or(k.as_str());
-            if !present_keys.contains(key) {
-                let s = match v {
-                    Value::String(st) => st.clone(),
-                    other => other.to_string(),
-                };
-                form = form.text(key.to_string(), s);
-            }
+    for (k, v) in forced_overrides {
+        if k == "model" {
+            continue;
         }
+        present_keys.insert(k.clone());
+        summary_parts.push(format!("!{k}={v}"));
+        form = form.text(k, v);
+    }
+    for (k, v) in default_overrides {
+        if k == "model" || present_keys.contains(&k) {
+            continue;
+        }
+        summary_parts.push(format!("{k}={v}"));
+        form = form.text(k, v);
     }
 
     let upstream_url = format!(
@@ -1079,7 +1390,26 @@ pub async fn proxy_multipart_endpoint(
 
     let resp = match ub.send().await {
         Ok(r) => r,
-        Err(e) => return json_err(StatusCode::BAD_GATEWAY, &format!("upstream error: {e}")),
+        Err(e) => {
+            let msg = format!("upstream error: {e}");
+            record_error_telemetry(
+                &state.telemetry,
+                ts,
+                req_id,
+                client.name,
+                endpoint_path,
+                requested_model,
+                decision.backend_name,
+                decision.upstream_model,
+                None,
+                None,
+                false,
+                StatusCode::BAD_GATEWAY,
+                start.elapsed().as_millis() as u64,
+                msg.clone(),
+            );
+            return json_err(StatusCode::BAD_GATEWAY, &msg);
+        }
     };
 
     let status_u16 = resp.status().as_u16();
@@ -1090,74 +1420,145 @@ pub async fn proxy_multipart_endpoint(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/json")
         .to_string();
-    let bytes = match resp.bytes().await {
-        Ok(b) => b,
-        Err(e) => return json_err(StatusCode::BAD_GATEWAY, &format!("upstream read error: {e}")),
-    };
-    let total_ms = start.elapsed().as_millis() as u64;
+    let is_binary = content_type.starts_with("image/")
+        || content_type.starts_with("audio/")
+        || content_type.starts_with("video/")
+        || content_type == "application/octet-stream";
 
-    let resp_preview = if content_type.starts_with("image/") || content_type.starts_with("audio/") {
-        format!("<binary {content_type}, {} bytes>", bytes.len())
-    } else {
-        truncate_str(&String::from_utf8_lossy(&bytes), MAX_CAPTURE_BYTES)
-    };
-
-    state
-        .interceptor
-        .post_response(&rctx, &decision, status_u16, Some(&resp_preview))
-        .await;
-
+    // Stream upstream multipart response (supports large edited images & SSE transcription streams)
+    let mut upstream_stream = resp.bytes_stream();
+    let state_bg = state.clone();
+    let endpoint_owned = endpoint_path.to_string();
+    let ct_owned = content_type.clone();
     let capture_enabled =
         client.capture_bodies || state.db.snapshot().settings.global_capture_bodies;
-    let body_cap = if capture_enabled {
-        let req_sum = truncate_str(&summary_parts.join(", "), MAX_CAPTURE_BYTES);
-        Some(BodyCapture {
-            request_id: req_id.clone(),
-            ts: ts.clone(),
-            client_name: client.name.clone(),
-            endpoint: endpoint_path.to_string(),
-            requested_model: requested_model.clone(),
-            upstream_model: decision.upstream_model.clone(),
-            raw_request: req_sum.clone(),
-            rewritten_request: req_sum,
-            raw_response: resp_preview,
-            status: status_u16,
-            ttft_ms: Some(total_ms),
-            total_ms,
-        })
+    let needs_post_body = state.interceptor.needs_body();
+    let req_sum = if capture_enabled {
+        truncate_str(&summary_parts.join(", "), MAX_CAPTURE_BYTES)
     } else {
-        None
+        String::new()
     };
 
-    state.telemetry.record_request(
-        &RequestLogEntry {
-            id: 0,
-            ts,
-            request_id: req_id,
-            client_name: client.name,
-            endpoint: endpoint_path.to_string(),
-            requested_model,
-            backend_id: decision.backend_name,
-            upstream_model: decision.upstream_model,
-            voice_in: None,
-            voice_out: None,
-            stream: false,
-            status: status_u16,
-            ttft_ms: Some(total_ms),
-            total_ms,
-            prompt_tokens: None,
-            completion_tokens: None,
-            error: if status_u16 >= 400 {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+    tokio::spawn(async move {
+        let mut ttft_ms: Option<u64> = None;
+        let mut captured_resp = Vec::<u8>::new();
+        let mut total_bytes: usize = 0;
+        let mut stream_err: Option<String> = None;
+
+        while let Some(chunk_res) = upstream_stream.next().await {
+            match chunk_res {
+                Ok(chunk) => {
+                    if ttft_ms.is_none() && !chunk.is_empty() {
+                        ttft_ms = Some(start.elapsed().as_millis() as u64);
+                    }
+                    total_bytes += chunk.len();
+                    if !is_binary
+                        && (capture_enabled || needs_post_body)
+                        && captured_resp.len() < MAX_CAPTURE_BYTES
+                    {
+                        let take = (MAX_CAPTURE_BYTES - captured_resp.len()).min(chunk.len());
+                        captured_resp.extend_from_slice(&chunk[..take]);
+                    }
+                    if tx.send(Ok(chunk)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    stream_err = Some(format!("upstream stream error: {e}"));
+                    let _ = tx
+                        .send(Err(std::io::Error::new(std::io::ErrorKind::Other, e)))
+                        .await;
+                    break;
+                }
+            }
+        }
+
+        let total_ms = start.elapsed().as_millis() as u64;
+        let resp_preview = if capture_enabled || needs_post_body {
+            if is_binary {
+                format!("<binary {ct_owned}, {total_bytes} bytes>")
+            } else {
+                String::from_utf8_lossy(&captured_resp).to_string()
+            }
+        } else {
+            String::new()
+        };
+
+        let logged_status = if stream_err.is_some() && total_bytes == 0 {
+            502
+        } else {
+            status_u16
+        };
+
+        state_bg
+            .interceptor
+            .post_response(
+                &rctx,
+                &decision,
+                logged_status,
+                if !resp_preview.is_empty() {
+                    Some(&resp_preview)
+                } else {
+                    None
+                },
+            )
+            .await;
+
+        let body_cap = if capture_enabled {
+            Some(BodyCapture {
+                request_id: req_id.clone(),
+                ts: ts.clone(),
+                client_name: client.name.clone(),
+                endpoint: endpoint_owned.clone(),
+                requested_model: requested_model.clone(),
+                upstream_model: decision.upstream_model.clone(),
+                raw_request: req_sum.clone(),
+                rewritten_request: req_sum,
+                raw_response: resp_preview,
+                status: logged_status,
+                ttft_ms,
+                total_ms,
+            })
+        } else {
+            None
+        };
+
+        let final_error = stream_err.or_else(|| {
+            if status_u16 >= 400 {
                 Some(format!("HTTP {status_u16}"))
             } else {
                 None
-            },
-            has_body: body_cap.is_some(),
-        },
-        body_cap,
-    );
+            }
+        });
 
-    let mut out = Response::new(Body::from(bytes));
+        state_bg.telemetry.record_request(
+            &RequestLogEntry {
+                id: 0,
+                ts,
+                request_id: req_id,
+                client_name: client.name,
+                endpoint: endpoint_owned,
+                requested_model,
+                backend_id: decision.backend_name,
+                upstream_model: decision.upstream_model,
+                voice_in: None,
+                voice_out: None,
+                stream: false,
+                status: logged_status,
+                ttft_ms,
+                total_ms,
+                prompt_tokens: None,
+                completion_tokens: None,
+                error: final_error,
+                has_body: body_cap.is_some(),
+            },
+            body_cap,
+        );
+    });
+
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+    let mut out = Response::new(Body::from_stream(stream));
     *out.status_mut() = status;
     copy_safe_upstream_headers(&upstream_headers, out.headers_mut());
     out
@@ -1227,7 +1628,7 @@ pub async fn handle_videos_generations(
     proxy_json_endpoint(state, headers, "/v1/videos/generations", payload).await
 }
 
-/// `GET /v1/videos/generations/{id}` — validates job_id and enforces job ownership.
+/// `GET /v1/videos/generations/{id}` — validates job_id, enforces persistent job ownership, and logs telemetry.
 pub async fn handle_videos_status(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1237,26 +1638,68 @@ pub async fn handle_videos_status(
         Ok(c) => c,
         Err(r) => return r,
     };
+    let req_id = Uuid::new_v4().to_string();
+    let start = Instant::now();
+    let ts = Utc::now().to_rfc3339();
+    let endpoint = "/v1/videos/generations/{id}";
+
     if !is_valid_job_id(&job_id) {
         return json_err(StatusCode::BAD_REQUEST, "invalid video job id");
     }
 
+    let db_c = state.db.clone();
+    let jid_c = job_id.clone();
+    let job_rec = tokio::task::spawn_blocking(move || db_c.lookup_video_job(&jid_c))
+        .await
+        .ok()
+        .flatten();
+
     let snap = state.db.snapshot();
-    // Prefer tracked (job_id -> backend_id, client_id) ownership record
-    let target_backend = if let Some((bid, owner_cid)) = state.telemetry.lookup_video_job(&job_id) {
-        if owner_cid != client.id {
-            return json_err(StatusCode::FORBIDDEN, "video job belongs to another client");
+    let target_backend = if let Some((bid, owner_cid)) = job_rec {
+        if owner_cid != client.id && client.id != VIRTUAL_ADMIN_CLIENT_ID {
+            let msg = "video job belongs to another client".to_string();
+            record_error_telemetry(
+                &state.telemetry,
+                ts,
+                req_id,
+                client.name,
+                endpoint,
+                job_id,
+                "unrouted".into(),
+                String::new(),
+                None,
+                None,
+                false,
+                StatusCode::FORBIDDEN,
+                start.elapsed().as_millis() as u64,
+                msg.clone(),
+            );
+            return json_err(StatusCode::FORBIDDEN, &msg);
         }
-        snap.backends
-            .iter()
-            .find(|b| b.enabled && b.id == bid)
-            .cloned()
+        find_enabled_backend(&snap, &bid).cloned()
     } else {
         None
     };
 
     let Some(b) = target_backend else {
-        return json_err(StatusCode::NOT_FOUND, &format!("video job '{job_id}' not found"));
+        let msg = format!("video job '{job_id}' not found");
+        record_error_telemetry(
+            &state.telemetry,
+            ts,
+            req_id,
+            client.name,
+            endpoint,
+            job_id,
+            "unrouted".into(),
+            String::new(),
+            None,
+            None,
+            false,
+            StatusCode::NOT_FOUND,
+            start.elapsed().as_millis() as u64,
+            msg.clone(),
+        );
+        return json_err(StatusCode::NOT_FOUND, &msg);
     };
 
     let url = format!(
@@ -1271,25 +1714,103 @@ pub async fn handle_videos_status(
     }
     match req.send().await {
         Ok(resp) => {
-            let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let status_u16 = resp.status().as_u16();
+            let status = StatusCode::from_u16(status_u16).unwrap_or(StatusCode::BAD_GATEWAY);
             let hdrs = resp.headers().clone();
-            match resp.bytes().await {
-                Ok(bytes) => {
-                    let mut out = Response::new(Body::from(bytes));
-                    *out.status_mut() = status;
-                    copy_safe_upstream_headers(&hdrs, out.headers_mut());
-                    out
+            let mut upstream_stream = resp.bytes_stream();
+            let tel = state.telemetry.clone();
+            let b_name = b.name.clone();
+
+            let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+            tokio::spawn(async move {
+                let mut stream_err: Option<String> = None;
+                let mut total_bytes = 0usize;
+                while let Some(chunk_res) = upstream_stream.next().await {
+                    match chunk_res {
+                        Ok(chunk) => {
+                            total_bytes += chunk.len();
+                            if tx.send(Ok(chunk)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            stream_err = Some(format!("upstream stream error: {e}"));
+                            let _ = tx
+                                .send(Err(std::io::Error::new(std::io::ErrorKind::Other, e)))
+                                .await;
+                            break;
+                        }
+                    }
                 }
-                Err(e) => json_err(StatusCode::BAD_GATEWAY, &format!("upstream read error: {e}")),
-            }
+                let logged_status = if stream_err.is_some() && total_bytes == 0 {
+                    502
+                } else {
+                    status_u16
+                };
+                tel.record_request(
+                    &RequestLogEntry {
+                        id: 0,
+                        ts,
+                        request_id: req_id,
+                        client_name: client.name,
+                        endpoint: endpoint.to_string(),
+                        requested_model: job_id,
+                        backend_id: b_name,
+                        upstream_model: String::new(),
+                        voice_in: None,
+                        voice_out: None,
+                        stream: false,
+                        status: logged_status,
+                        ttft_ms: None,
+                        total_ms: start.elapsed().as_millis() as u64,
+                        prompt_tokens: None,
+                        completion_tokens: None,
+                        error: stream_err.or_else(|| {
+                            if status_u16 >= 400 {
+                                Some(format!("HTTP {status_u16}"))
+                            } else {
+                                None
+                            }
+                        }),
+                        has_body: false,
+                    },
+                    None,
+                );
+            });
+
+            let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+            let mut out = Response::new(Body::from_stream(stream));
+            *out.status_mut() = status;
+            copy_safe_upstream_headers(&hdrs, out.headers_mut());
+            out
         }
-        Err(e) => json_err(StatusCode::BAD_GATEWAY, &format!("upstream error: {e}")),
+        Err(e) => {
+            let msg = format!("upstream error: {e}");
+            record_error_telemetry(
+                &state.telemetry,
+                ts,
+                req_id,
+                client.name,
+                endpoint,
+                job_id,
+                b.name,
+                String::new(),
+                None,
+                None,
+                false,
+                StatusCode::BAD_GATEWAY,
+                start.elapsed().as_millis() as u64,
+                msg.clone(),
+            );
+            json_err(StatusCode::BAD_GATEWAY, &msg)
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::{ClientModelExposure, ModelAlias, VoiceAlias};
 
     #[test]
     fn sse_usage_parser_handles_split_chunks_and_no_space() {
@@ -1307,5 +1828,148 @@ mod tests {
         assert!(!is_valid_job_id("../admin/status"));
         assert!(!is_valid_job_id("abc?foo=1"));
         assert!(!is_valid_job_id(""));
+    }
+
+    #[test]
+    fn merge_json_obj_resolves_force_and_default_conflicts() {
+        let mut base = json!({"!temperature": 0.2, "top_p": 0.9});
+        merge_json_obj(&mut base, &json!({"temperature": 0.7, "!top_p": 0.5}));
+        assert_eq!(base.get("!temperature"), None);
+        assert_eq!(base.get("temperature"), Some(&json!(0.7)));
+        assert_eq!(base.get("top_p"), None);
+        assert_eq!(base.get("!top_p"), Some(&json!(0.5)));
+    }
+
+    #[tokio::test]
+    async fn voice_alias_respects_client_isolation_and_model_alias() {
+        let base = std::env::temp_dir().join(format!("uem-proxy-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let db = ConfigDb::open(&base.join("config.db")).unwrap();
+        db.ensure_bootstrap("admin", Some("testpass123"), 720, 30, 30)
+            .unwrap();
+
+        let b_tts_allowed = db
+            .upsert_backend(
+                None,
+                "kokoro".into(),
+                "tts".into(),
+                "http://127.0.0.1:8880".into(),
+                None,
+                false,
+                true,
+                vec![],
+            )
+            .unwrap();
+        let b_tts_secret = db
+            .upsert_backend(
+                None,
+                "secret-tts".into(),
+                "tts".into(),
+                "http://127.0.0.1:8881".into(),
+                None,
+                false,
+                true,
+                vec![],
+            )
+            .unwrap();
+
+        db.upsert_model_alias(ModelAlias {
+            id: String::new(),
+            alias_name: "tts-fast".into(),
+            backend_id: b_tts_allowed.id.clone(),
+            upstream_model: "kokoro-v1".into(),
+            modality: "tts".into(),
+            default_params: json!({}),
+            input_modalities: vec!["text".into()],
+            output_modalities: vec!["audio".into()],
+            supported_parameters: vec![],
+            context_override: None,
+            enabled: true,
+        })
+        .unwrap();
+
+        db.upsert_voice_alias(VoiceAlias {
+            id: String::new(),
+            alias_name: "narrator".into(),
+            backend_id: b_tts_allowed.id.clone(),
+            upstream_model: None, // must resolve via tts-fast -> kokoro-v1
+            upstream_voice: "af_heart".into(),
+            enabled: true,
+        })
+        .unwrap();
+
+        db.upsert_voice_alias(VoiceAlias {
+            id: String::new(),
+            alias_name: "secret-voice".into(),
+            backend_id: b_tts_secret.id.clone(),
+            upstream_model: Some("secret-model".into()),
+            upstream_voice: "v_secret".into(),
+            enabled: true,
+        })
+        .unwrap();
+
+        let client = db
+            .upsert_client(ClientProfile {
+                id: String::new(),
+                name: "restricted".into(),
+                description: None,
+                allow_all_models: false,
+                capture_bodies: false,
+                default_params: json!({}),
+                enabled: true,
+                created_at: String::new(),
+            })
+            .unwrap();
+
+        db.upsert_client_exposure(ClientModelExposure {
+            id: String::new(),
+            client_id: client.id.clone(),
+            model_name: "tts-fast".into(),
+            backend_id: None,
+            upstream_model: None,
+            input_modalities: vec!["text".into()],
+            output_modalities: vec!["audio".into()],
+            supported_parameters: vec![],
+            context_override: None,
+            param_overrides: json!({}),
+            enabled: true,
+        })
+        .unwrap();
+
+        let resolver = DeterministicRouteResolver { db: db.clone() };
+
+        // Allowed voice alias without upstream_model resolves via model alias -> kokoro-v1
+        let ok_dec = resolver
+            .resolve(&RouteRequestContext {
+                request_id: "r1".into(),
+                client_id: client.id.clone(),
+                client_name: client.name.clone(),
+                endpoint: "/v1/audio/speech".into(),
+                requested_model: "tts-fast".into(),
+                requested_voice: Some("narrator".into()),
+                headers: HashMap::new(),
+                payload_preview: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(ok_dec.upstream_model, "kokoro-v1");
+        assert_eq!(ok_dec.upstream_voice.as_deref(), Some("af_heart"));
+
+        // Voice alias pointing at unexposed backend must be rejected with Forbidden
+        let denied = resolver
+            .resolve(&RouteRequestContext {
+                request_id: "r2".into(),
+                client_id: client.id.clone(),
+                client_name: client.name.clone(),
+                endpoint: "/v1/audio/speech".into(),
+                requested_model: "tts-fast".into(),
+                requested_voice: Some("secret-voice".into()),
+                headers: HashMap::new(),
+                payload_preview: None,
+            })
+            .await;
+        assert!(matches!(denied, Err(RouteError::Forbidden(_))));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
