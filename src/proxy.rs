@@ -114,12 +114,16 @@ impl RouteResolver for DeterministicRouteResolver {
             .get(&ctx.requested_model)
             .and_then(|&i| snap.model_aliases.get(i));
 
-        let matched_voice_alias = ctx.requested_voice.as_ref().and_then(|v| {
-            snap.voice_aliases_by_name
-                .get(v)
-                .and_then(|&i| snap.voice_aliases.get(i))
-                .filter(|va| find_enabled_backend(&snap, &va.backend_id).is_some())
-        });
+        let matched_voice_alias = if ctx.endpoint == "/v1/audio/speech" {
+            ctx.requested_voice.as_ref().and_then(|v| {
+                snap.voice_aliases_by_name
+                    .get(v)
+                    .and_then(|&i| snap.voice_aliases.get(i))
+                    .filter(|va| find_enabled_backend(&snap, &va.backend_id).is_some())
+            })
+        } else {
+            None
+        };
 
         // Strict precedence merge (lowest -> highest): client defaults -> model alias -> client exposure
         let mut merged_params = client_default_params;
@@ -226,10 +230,10 @@ fn merge_json_obj(dst: &mut Value, src: &Value) {
     }
 }
 
-fn virtual_admin_client() -> ClientProfile {
+fn virtual_admin_client(key_name: &str) -> ClientProfile {
     ClientProfile {
         id: VIRTUAL_ADMIN_CLIENT_ID.to_string(),
-        name: "admin".to_string(),
+        name: format!("admin:{key_name}"),
         description: Some("Virtual admin profile".to_string()),
         allow_all_models: true,
         capture_bodies: false,
@@ -253,17 +257,7 @@ fn resolve_client(state: &AppState, headers: &HeaderMap) -> Result<ClientProfile
                 }
             }
             if key.role == "admin" {
-                if let Some(cp) = snap.clients.iter().find(|c| c.name == "default" && c.enabled) {
-                    return Ok(cp.clone());
-                }
-                if let Some(cp) = snap
-                    .clients
-                    .iter()
-                    .find(|c| c.enabled && c.allow_all_models)
-                {
-                    return Ok(cp.clone());
-                }
-                return Ok(virtual_admin_client());
+                return Ok(virtual_admin_client(&key.name));
             }
         }
         return Err(json_err(StatusCode::UNAUTHORIZED, "invalid API key"));
@@ -445,10 +439,24 @@ pub async fn handle_list_models(
         .iter()
         .filter(|e| e.enabled && e.client_id == client.id)
     {
-        let alias = snap
-            .model_aliases_by_name
-            .get(&ex.model_name)
-            .and_then(|&i| snap.model_aliases.get(i));
+        let pinned_explicit = ex.backend_id.is_some() && ex.upstream_model.is_some();
+        if let Some(ref bid) = ex.backend_id {
+            if !enabled_backends.contains_key(bid.as_str()) {
+                continue;
+            }
+        }
+        let alias = if pinned_explicit {
+            None
+        } else {
+            snap.model_aliases_by_name
+                .get(&ex.model_name)
+                .and_then(|&i| snap.model_aliases.get(i))
+        };
+        if let Some(a) = alias {
+            if !enabled_backends.contains_key(a.backend_id.as_str()) {
+                continue;
+            }
+        }
         let disc = snap.discovered_models.iter().find(|d| {
             if !enabled_backends.contains_key(d.backend_id.as_str()) {
                 return false;
@@ -824,13 +832,19 @@ pub async fn proxy_json_endpoint(
         if let Some(ov) = decision.param_overrides.as_object() {
             for (k, v) in ov {
                 if let Some(force_key) = k.strip_prefix('!') {
-                    obj.insert(force_key.to_string(), v.clone());
-                } else if !obj.contains_key(k) {
+                    if force_key != "model" {
+                        obj.insert(force_key.to_string(), v.clone());
+                    }
+                } else if k != "model" && !obj.contains_key(k) {
                     obj.insert(k.clone(), v.clone());
                 }
             }
         }
     }
+    let is_stream = payload
+        .get("stream")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     let rewritten_req_str = if capture_enabled {
         truncate_str(
@@ -1075,9 +1089,10 @@ pub async fn proxy_json_endpoint(
                     let jid_owned = jid.to_string();
                     let bid = decision.backend_id.clone();
                     let cid = client.id.clone();
-                    tokio::task::spawn_blocking(move || {
+                    let _ = tokio::task::spawn_blocking(move || {
                         db_c.record_video_job(&jid_owned, &bid, &cid);
-                    });
+                    })
+                    .await;
                 }
             }
         }

@@ -275,6 +275,9 @@ fn collect_sync_targets(
             .clients_by_id
             .get(cid)
             .and_then(|&idx| snap.clients.get(idx));
+        if !client.map(|c| c.enabled).unwrap_or(false) {
+            return out;
+        }
 
         for ex in snap
             .exposures

@@ -247,6 +247,9 @@
             <button class="btn" id="btnAddExposure">Save Exposure</button>
             <button class="btn sec" id="btnResetExposure">New</button>
           </div>
+          <div class="row">
+            <input id="expClientFilter" placeholder="Filter exposures by Client ID" style="width:260px" />
+          </div>
           <table><thead><tr><th>Client ID</th><th>Model</th><th>Enabled</th><th>In / Out</th><th>n_ctx</th><th>Overrides</th><th></th></tr></thead>
             <tbody id="exposuresTbody"></tbody></table>
         </div>
@@ -470,11 +473,16 @@ document.body.addEventListener('click', (ev) => {
 
 document.getElementById('btnResetBackend').addEventListener('click', () => {
   ['bId','bName','bUrl','bKey','bVoices'].forEach(i => document.getElementById(i).value = '');
+  document.getElementById('bKind').value = 'llamacpp';
   document.getElementById('bClearKey').checked = false;
   document.getElementById('bEnabled').checked = true;
 });
 document.getElementById('btnResetAlias').addEventListener('click', () => {
   ['aId','aName','aBackend','aUpstream','aCtx'].forEach(i => document.getElementById(i).value = '');
+  document.getElementById('aModality').value = 'text';
+  document.getElementById('aInMod').value = 'text,image';
+  document.getElementById('aOutMod').value = 'text';
+  document.getElementById('aSupParams').value = 'temperature,top_p,max_tokens,stop,seed,tools,tool_choice';
   document.getElementById('aParams').value = '{}';
   document.getElementById('aEnabled').checked = true;
 });
@@ -491,6 +499,9 @@ document.getElementById('btnResetClient').addEventListener('click', () => {
 });
 document.getElementById('btnResetExposure').addEventListener('click', () => {
   ['eId','eClient','eModel','eBackend','eUpstream','eCtx'].forEach(i => document.getElementById(i).value = '');
+  document.getElementById('eInMod').value = 'text,image';
+  document.getElementById('eOutMod').value = 'text';
+  document.getElementById('eSupParams').value = 'temperature,top_p,max_tokens,stop,seed,tools,tool_choice';
   document.getElementById('eOverrides').value = '{}';
   document.getElementById('eEnabled').checked = true;
 });
@@ -563,14 +574,7 @@ async function refreshAll() {
     <td><button class="btn sec sm" data-action="edit-client" data-id="${esc(c.id)}">Edit</button>
         <button class="btn danger sm" data-action="del-client" data-id="${esc(c.id)}">Delete</button></td></tr>`).join('');
 
-  document.getElementById('exposuresTbody').innerHTML = cache.exposures.map(e => `<tr>
-    <td class="mono">${esc(e.client_id)}</td><td class="mono"><strong>${esc(e.model_name)}</strong></td>
-    <td>${enPill(e.enabled)}</td>
-    <td class="mono">${esc(e.input_modalities.join(','))} / ${esc(e.output_modalities.join(','))}</td>
-    <td class="mono">${e.context_override ?? 'auto'}</td>
-    <td class="mono">${esc(JSON.stringify(e.param_overrides))}</td>
-    <td><button class="btn sec sm" data-action="edit-exposure" data-id="${esc(e.id)}">Edit</button>
-        <button class="btn danger sm" data-action="del-exposure" data-id="${esc(e.id)}">Delete</button></td></tr>`).join('');
+  renderExposures();
 
   document.getElementById('keysTbody').innerHTML = (ks.keys || []).map(k => `<tr>
     <td>${esc(k.name)}</td><td><span class="pill info">${esc(k.role)}</span></td>
@@ -614,12 +618,26 @@ document.getElementById('btnSyncOwu').addEventListener('click', () => runSafe(as
   toast(r.message, true);
 }));
 
+function renderExposures() {
+  const cf = (document.getElementById('expClientFilter')?.value || '').trim().toLowerCase();
+  const rows = cf ? cache.exposures.filter(e => e.client_id.toLowerCase().includes(cf)) : cache.exposures;
+  document.getElementById('exposuresTbody').innerHTML = rows.map(e => `<tr>
+    <td class="mono">${esc(e.client_id)}</td><td class="mono"><strong>${esc(e.model_name)}</strong></td>
+    <td>${enPill(e.enabled)}</td>
+    <td class="mono">${esc(e.input_modalities.join(','))} / ${esc(e.output_modalities.join(','))}</td>
+    <td class="mono">${e.context_override ?? 'auto'}</td>
+    <td class="mono">${esc(JSON.stringify(e.param_overrides))}</td>
+    <td><button class="btn sec sm" data-action="edit-exposure" data-id="${esc(e.id)}">Edit</button>
+        <button class="btn danger sm" data-action="del-exposure" data-id="${esc(e.id)}">Delete</button></td></tr>`).join('');
+}
+document.getElementById('expClientFilter').addEventListener('input', renderExposures);
+
 document.getElementById('btnSaveSettings').addEventListener('click', () => runSafe(async () => {
   await api('/api/admin/settings', { method:'POST', body: JSON.stringify({
     global_capture_bodies: document.getElementById('setCapture').checked,
-    flush_interval_minutes: parseInt(document.getElementById('setFlush').value, 10) || 720,
-    archive_after_days: parseInt(document.getElementById('setArchive').value, 10) || 30,
-    poll_interval_seconds: parseInt(document.getElementById('setPoll').value, 10) || 30
+    flush_interval_minutes: Number(document.getElementById('setFlush').value),
+    archive_after_days: Number(document.getElementById('setArchive').value),
+    poll_interval_seconds: Number(document.getElementById('setPoll').value)
   })});
   await refreshAll();
 }, 'Saved telemetry settings'));
@@ -678,7 +696,7 @@ document.getElementById('btnAddClient').addEventListener('click', () => runSafe(
   const desc = document.getElementById('cDesc').value.trim();
   await api('/api/admin/clients', { method:'POST', body: JSON.stringify({
     id: document.getElementById('cId').value || '', name: document.getElementById('cName').value,
-    description: desc || null,
+    description: desc,
     allow_all_models: document.getElementById('cAllowAll').checked, capture_bodies: document.getElementById('cCapture').checked,
     default_params: JSON.parse(document.getElementById('cDefaults').value || '{}'),
     enabled: document.getElementById('cEnabled').checked, created_at: ''

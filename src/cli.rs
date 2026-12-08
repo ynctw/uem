@@ -230,13 +230,15 @@ pub async fn run_ctl(
         }
         eprintln!("Connected to live inspector stream (Ctrl-C to stop)...");
         let mut stream = resp.bytes_stream();
-        let mut buf = String::new();
+        let mut buf: Vec<u8> = Vec::new();
         while let Some(chunk) = stream.next().await {
             let bytes = chunk.map_err(|e| format!("stream error: {e}"))?;
-            buf.push_str(&String::from_utf8_lossy(&bytes));
-            while let Some(pos) = buf.find('\n') {
-                let line = buf[..pos].trim_end_matches('\r').to_string();
-                buf.drain(..=pos);
+            buf.extend_from_slice(&bytes);
+            while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                let raw_line: Vec<u8> = buf.drain(..=pos).collect();
+                let line = String::from_utf8_lossy(&raw_line)
+                    .trim_end_matches(['\r', '\n'])
+                    .to_string();
                 if let Some(data) = line.strip_prefix("data:") {
                     let payload = data.trim();
                     if let Ok(val) = serde_json::from_str::<Value>(payload) {

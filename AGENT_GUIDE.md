@@ -52,7 +52,7 @@ In `client.default_params`, `alias.default_params`, and `exposure.param_override
 | `POST /api/admin/keys` | Generate key: `{"name","role":"admin"\|"client","client_id"?}` (plaintext returned once) |
 | `DELETE /api/admin/keys/{id}` | Revoke API key |
 | `GET /api/admin/settings` | Get `settings` and `owu` config |
-| `POST /api/admin/settings` | Update dynamic settings (`flush_interval_minutes`: `1..=43200`, `archive_after_days`: `1..=3650`, `poll_interval_seconds`: `5..=86400`) |
+| `POST /api/admin/settings` | Update dynamic settings (all 4 fields required): `{"global_capture_bodies": bool, "flush_interval_minutes": 1..=43200, "archive_after_days": 1..=3650, "poll_interval_seconds": 5..=86400}` |
 | `POST /api/admin/owu` | Update OWU config: `{"enabled","base_url","api_key"?,"clear_api_key"?,"client_id"?,"compact_ratio","sync_capabilities"}` |
 | `POST /api/admin/owu/sync` | Trigger Open WebUI sync immediately |
 | `POST /api/admin/flush` | Flush `/scratch` -> `/logs` and archive old logs immediately |

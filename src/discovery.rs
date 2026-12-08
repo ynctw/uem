@@ -308,6 +308,7 @@ pub async fn poll_all_backends(client: &Client, db: &ConfigDb, telemetry: &Telem
     let live_backends: HashSet<(String, String)> = snap
         .backends
         .iter()
+        .filter(|b| b.enabled)
         .map(|b| (b.name.clone(), b.kind.clone()))
         .collect();
     let live_models: HashSet<(String, String)> = snap

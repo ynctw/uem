@@ -780,7 +780,12 @@ impl ConfigDb {
             has_api_key: !final_key.is_empty(),
             api_key: final_key,
             clear_api_key: false,
-            client_id: incoming.client_id.clone(),
+            client_id: incoming
+                .client_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
             compact_ratio: incoming.compact_ratio.clamp(0.1, 1.0),
             sync_capabilities: incoming.sync_capabilities,
             last_sync_at: incoming.last_sync_at.clone().or(existing.last_sync_at),
@@ -1360,9 +1365,11 @@ impl ConfigDb {
             if let Some((eid, created_at, prev_desc)) = existing {
                 c.id = eid;
                 c.created_at = created_at;
-                if c.description.is_none() {
-                    c.description = prev_desc;
-                }
+                c.description = match c.description {
+                    None => prev_desc,
+                    Some(ref s) if s.trim().is_empty() => None,
+                    other => other,
+                };
                 conn.execute(
                     "UPDATE client_profiles SET name=?1, description=?2, allow_all_models=?3, capture_bodies=?4, default_params_json=?5, enabled=?6 WHERE id=?7",
                     params![

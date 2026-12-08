@@ -246,12 +246,19 @@ impl TelemetryStore {
     }
 
     pub fn record_request(&self, entry: &RequestLogEntry, body: Option<BodyCapture>) {
+        let metric_model = if entry.endpoint == "/v1/videos/generations/{id}" {
+            "<video_status>".to_string()
+        } else if entry.backend_id == "unrouted" {
+            "<unrouted>".to_string()
+        } else {
+            entry.requested_model.clone()
+        };
         if let Ok(mut m) = self.metrics.lock() {
             *m.requests
                 .entry((
                     entry.client_name.clone(),
                     entry.backend_id.clone(),
-                    entry.requested_model.clone(),
+                    metric_model.clone(),
                     entry.endpoint.clone(),
                     entry.status,
                 ))
@@ -259,7 +266,7 @@ impl TelemetryStore {
             let k = (
                 entry.client_name.clone(),
                 entry.backend_id.clone(),
-                entry.requested_model.clone(),
+                metric_model,
             );
             *m.duration_ms_sum.entry(k.clone()).or_insert(0) += entry.total_ms;
             *m.duration_count.entry(k.clone()).or_insert(0) += 1;
