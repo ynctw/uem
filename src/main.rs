@@ -118,6 +118,7 @@ async fn run_server() -> Result<(), String> {
         &cfg.log_dir,
         &cfg.archive_dir,
         cfg.scratch_max_bodies,
+        cfg.scratch_max_body_bytes,
     )?;
     let http = tls::build_http_client(cfg.custom_ca_bundle.as_deref())?;
     let router: Arc<dyn traits::RouteResolver> =
@@ -182,13 +183,18 @@ async fn run_server() -> Result<(), String> {
         let st = state.clone();
         tokio::spawn(async move {
             let mut last_flush = tokio::time::Instant::now();
+            // Set after a failed flush so the next attempt waits 60s instead of a whole interval.
+            let mut retry_in: Option<Duration> = None;
             loop {
                 let ds = st.db.get_dynamic_settings();
                 let mins = ds
                     .flush_interval_minutes
                     .clamp(telemetry::MIN_FLUSH_MINUTES, telemetry::MAX_FLUSH_MINUTES);
                 let interval = Duration::from_secs(mins.saturating_mul(60));
-                let remaining = interval.saturating_sub(last_flush.elapsed());
+                let remaining = match retry_in.take() {
+                    Some(delay) => delay,
+                    None => interval.saturating_sub(last_flush.elapsed()),
+                };
                 tokio::select! {
                     _ = tokio::time::sleep(remaining) => {
                         let tel = st.telemetry.clone();
@@ -201,11 +207,17 @@ async fn run_server() -> Result<(), String> {
                                     archived_files = rep.archived_files,
                                     "periodic scratch flush complete"
                                 );
+                                last_flush = tokio::time::Instant::now();
                             }
-                            Ok(Err(e)) => tracing::error!(error = %e, "periodic scratch flush failed"),
-                            Err(e) => tracing::error!(error = %e, "flush task join error"),
+                            Ok(Err(e)) => {
+                                tracing::error!(error = %e, "periodic scratch flush failed");
+                                retry_in = Some(Duration::from_secs(60));
+                            }
+                            Err(e) => {
+                                tracing::error!(error = %e, "flush task join error");
+                                retry_in = Some(Duration::from_secs(60));
+                            }
                         }
-                        last_flush = tokio::time::Instant::now();
                     }
                     _ = st.settings_notify.notified() => {
                         // Recalculate remaining time against existing last_flush without resetting timer

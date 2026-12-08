@@ -121,7 +121,27 @@ uem ctl change-password --username admin --new-password "new-strong-password"
   never routed reports `model="<unrouted>"`.
 - Requests UEM rejects before routing (missing `model`, malformed multipart, invalid job id) are
   recorded with `status=400` and `backend_id="unrouted"`.
-- A request whose client went away mid-stream is logged with `status=499` and
-  `error="client_disconnected"`.
 - Flush is at-least-once. A crash between the JSONL append and the scratch mark can repeat a line in
   the next file. Consumers must dedupe on `request_id`.
+
+## Scratch budgets and write accounting
+
+`/scratch` is a tmpfs. Two limits keep it from filling:
+
+- `UEM_SCRATCH_MAX_BODIES` (default `2000`) caps the number of stored raw body captures.
+- `UEM_SCRATCH_MAX_BODY_MB` (default `256`) caps the total bytes of those captures. UEM deletes the
+  oldest captures first, then returns freed pages to the operating system with
+  `PRAGMA incremental_vacuum`.
+
+Keep the `/scratch` tmpfs size at least 2x `UEM_SCRATCH_MAX_BODY_MB`. SQLite needs the extra space
+for its WAL files and its page cache.
+
+The Prometheus surface reports the state of the scratch pipeline:
+
+- `uem_telemetry_dropped_writes_total` — writes not queued because the queue was full.
+- `uem_telemetry_failed_writes_total` — writes the database rejected, for example `SQLITE_FULL`.
+- `uem_scratch_body_bytes` — bytes currently held by captured bodies.
+
+UEM logs a failed write at most once per 60 seconds and counts every failure. Flush reads the
+unflushed rows in batches of 2,000 and moves at most 200,000 rows per run. A failed flush retries
+after 60 seconds instead of waiting for a whole interval.

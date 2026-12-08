@@ -344,9 +344,14 @@ impl TestEnv {
         let db = ConfigDb::open(&dir.join("data").join("config.db")).unwrap();
         db.ensure_bootstrap("admin", Some("test-admin-password"), 720, 30, 30)
             .unwrap();
-        let telemetry =
-            TelemetryStore::open(&dir.join("scratch"), &dir.join("logs"), &dir.join("archive"), 50)
-                .unwrap();
+        let telemetry = TelemetryStore::open(
+            &dir.join("scratch"),
+            &dir.join("logs"),
+            &dir.join("archive"),
+            50,
+            2 * 1024 * 1024,
+        )
+        .unwrap();
         let http = crate::tls::build_http_client(None::<&Path>).unwrap();
 
         let backend = db

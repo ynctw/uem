@@ -30,6 +30,10 @@ pub const METRIC_IDLE_RETENTION: std::time::Duration = std::time::Duration::from
 pub const METRIC_OVERFLOW_LABEL: &str = "<other>";
 /// `backend_id` and `backend_name` value for requests that never reached a backend.
 pub const UNROUTED: &str = "unrouted";
+/// Rows one flush batch loads. Keeps flush memory flat regardless of the backlog size.
+pub const FLUSH_BATCH: usize = 2_000;
+/// Rows one flush run may move. Bounds flush duration; the rest moves on the next run.
+pub const MAX_FLUSH_ROWS: usize = 200_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestLogEntry {
@@ -135,6 +139,10 @@ pub struct TelemetryStore {
     owu_sync_err: Arc<AtomicU64>,
     last_flush_unix: Arc<AtomicI64>,
     dropped_writes: Arc<AtomicU64>,
+    /// SQLite write failures. `SQLITE_FULL` on a full `/scratch` tmpfs is the common cause.
+    failed_writes: Arc<AtomicU64>,
+    /// Bytes held by `body_captures`, tracked so byte-budget eviction stays cheap per request.
+    body_bytes: Arc<AtomicI64>,
 }
 
 impl TelemetryStore {
@@ -143,6 +151,7 @@ impl TelemetryStore {
         log_dir: &Path,
         archive_dir: &Path,
         scratch_max_bodies: usize,
+        scratch_max_body_bytes: usize,
     ) -> Result<Self, String> {
         let db_path = scratch_dir.join("telemetry.db");
         let conn =
@@ -152,6 +161,8 @@ impl TelemetryStore {
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA busy_timeout = 5000;
+            PRAGMA page_size = 4096;
+            PRAGMA auto_vacuum = INCREMENTAL;
 
             CREATE TABLE IF NOT EXISTS request_logs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -191,7 +202,8 @@ impl TelemetryStore {
                 raw_response TEXT NOT NULL,
                 status INTEGER NOT NULL,
                 ttft_ms INTEGER,
-                total_ms INTEGER NOT NULL
+                total_ms INTEGER NOT NULL,
+                bytes INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS audit_logs (
@@ -207,10 +219,53 @@ impl TelemetryStore {
         )
         .map_err(|e| format!("init telemetry schema: {e}"))?;
 
+        // A scratch database created by an older build has no `backend_name` or `bytes` column.
+        // `CREATE TABLE IF NOT EXISTS` never adds columns, so add them here.
+        for (table, column, decl) in [
+            ("request_logs", "backend_name", "TEXT NOT NULL DEFAULT ''"),
+            ("body_captures", "bytes", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            let present = conn
+                .query_row(
+                    &format!(
+                        "SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = '{column}'"
+                    ),
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                > 0;
+            if !present {
+                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl};"))
+                    .map_err(|e| format!("add {table}.{column}: {e}"))?;
+            }
+        }
+
         let scratch_conn = Arc::new(Mutex::new(conn));
         let (writer_tx, writer_rx) = mpsc::sync_channel::<WriterCmd>(4096);
         let writer_conn = scratch_conn.clone();
         let max_bodies = scratch_max_bodies.max(1) as i64;
+        // A budget below 1 MiB would reject every capture, so keep a floor.
+        let max_body_bytes = scratch_max_body_bytes.max(1024 * 1024) as i64;
+        let failed_writes = Arc::new(AtomicU64::new(0));
+        let body_bytes = Arc::new(AtomicI64::new(0));
+
+        // Resume the byte budget after a restart: `/scratch` can survive a process crash.
+        let stored_bytes = scratch_conn
+            .lock()
+            .ok()
+            .and_then(|c| {
+                c.query_row(
+                    "SELECT IFNULL(SUM(bytes), 0) FROM body_captures",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .ok()
+            })
+            .unwrap_or(0);
+        body_bytes.store(stored_bytes.max(0), Ordering::Relaxed);
+        let writer_body_bytes = body_bytes.clone();
+        let writer_failed_writes = failed_writes.clone();
 
         std::thread::Builder::new()
             .name("uem-telemetry-writer".into())
@@ -218,8 +273,30 @@ impl TelemetryStore {
                 while let Ok(cmd) = writer_rx.recv() {
                     match cmd {
                         WriterCmd::RecordRequest(entry, body) => {
-                            if let Ok(conn) = writer_conn.lock() {
-                                write_request_row(&conn, &entry, body.as_deref(), max_bodies);
+                            match writer_conn.lock() {
+                                Ok(conn) => {
+                                    if let Err(e) = write_request_row(
+                                        &conn,
+                                        &entry,
+                                        body.as_deref(),
+                                        max_bodies,
+                                        max_body_bytes,
+                                        &writer_body_bytes,
+                                    ) {
+                                        note_write_failure(
+                                            &writer_failed_writes,
+                                            "telemetry: request row write",
+                                            &e,
+                                        );
+                                    }
+                                }
+                                Err(_) => {
+                                    note_write_failure(
+                                        &writer_failed_writes,
+                                        "telemetry: scratch mutex poisoned",
+                                        "lock poisoned",
+                                    );
+                                }
                             }
                         }
                         WriterCmd::RecordAudit {
@@ -227,14 +304,27 @@ impl TelemetryStore {
                             category,
                             actor,
                             message,
-                        } => {
-                            if let Ok(conn) = writer_conn.lock() {
-                                let _ = conn.execute(
+                        } => match writer_conn.lock() {
+                            Ok(conn) => {
+                                if let Err(e) = conn.execute(
                                     "INSERT INTO audit_logs (ts, category, actor, message, flushed) VALUES (?1, ?2, ?3, ?4, 0)",
                                     params![ts, category, actor, message],
+                                ) {
+                                    note_write_failure(
+                                        &writer_failed_writes,
+                                        "telemetry: audit row write",
+                                        &e.to_string(),
+                                    );
+                                }
+                            }
+                            Err(_) => {
+                                note_write_failure(
+                                    &writer_failed_writes,
+                                    "telemetry: scratch mutex poisoned",
+                                    "lock poisoned",
                                 );
                             }
-                        }
+                        },
                         WriterCmd::SyncBarrier(ack) => {
                             let _ = ack.send(());
                         }
@@ -257,6 +347,8 @@ impl TelemetryStore {
             owu_sync_err: Arc::new(AtomicU64::new(0)),
             last_flush_unix: Arc::new(AtomicI64::new(0)),
             dropped_writes: Arc::new(AtomicU64::new(0)),
+            failed_writes,
+            body_bytes,
         })
     }
 
@@ -507,66 +599,56 @@ impl TelemetryStore {
         std::fs::create_dir_all(&self.log_dir).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(&self.archive_dir).map_err(|e| e.to_string())?;
 
-        let (reqs, audits) = {
-            let conn = self
-                .scratch_conn
-                .lock()
-                .map_err(|_| "scratch db lock poisoned".to_string())?;
-            let mut rstmt = conn
-                .prepare(
-                    "SELECT id, ts, request_id, client_name, endpoint, requested_model, backend_id, backend_name, upstream_model, voice_in, voice_out, stream, status, ttft_ms, total_ms, prompt_tokens, completion_tokens, error, has_body
-                     FROM request_logs WHERE flushed = 0 ORDER BY id ASC",
-                )
-                .map_err(|e| e.to_string())?;
-            let reqs: Vec<RequestLogEntry> = rstmt
-                .query_map([], |r| {
-                    Ok(RequestLogEntry {
-                        id: r.get(0)?,
-                        ts: r.get(1)?,
-                        request_id: r.get(2)?,
-                        client_name: r.get(3)?,
-                        endpoint: r.get(4)?,
-                        requested_model: r.get(5)?,
-                        backend_id: r.get(6)?,
-                        upstream_model: r.get(7)?,
-                        voice_in: r.get(8)?,
-                        voice_out: r.get(9)?,
-                        stream: r.get::<_, i64>(10)? != 0,
-                        status: r.get::<_, i64>(11)? as u16,
-                        ttft_ms: r.get::<_, Option<i64>>(12)?.map(|v| v as u64),
-                        total_ms: r.get::<_, i64>(13)? as u64,
-                        prompt_tokens: r.get::<_, Option<i64>>(14)?.map(|v| v as u64),
-                        completion_tokens: r.get::<_, Option<i64>>(15)?.map(|v| v as u64),
-                        error: r.get(16)?,
-                        has_body: r.get::<_, i64>(17)? != 0,
-                        backend_name: r.get(18)?,
+        // Keyset batches: one batch loads at most FLUSH_BATCH rows, one run moves at most
+        // MAX_FLUSH_ROWS rows. Memory and run time stay flat regardless of the backlog size.
+        let mut flushed_requests = 0usize;
+        let mut cursor: i64 = 0;
+        loop {
+            let reqs: Vec<RequestLogEntry> = {
+                let conn = self
+                    .scratch_conn
+                    .lock()
+                    .map_err(|_| "scratch db lock poisoned".to_string())?;
+                let mut rstmt = conn
+                    .prepare(
+                        "SELECT id, ts, request_id, client_name, endpoint, requested_model, backend_id, backend_name, upstream_model, voice_in, voice_out, stream, status, ttft_ms, total_ms, prompt_tokens, completion_tokens, error, has_body
+                         FROM request_logs WHERE flushed = 0 AND id > ?1 ORDER BY id ASC LIMIT ?2",
+                    )
+                    .map_err(|e| e.to_string())?;
+                rstmt
+                    .query_map(params![cursor, FLUSH_BATCH as i64], |r| {
+                        Ok(RequestLogEntry {
+                            id: r.get(0)?,
+                            ts: r.get(1)?,
+                            request_id: r.get(2)?,
+                            client_name: r.get(3)?,
+                            endpoint: r.get(4)?,
+                            requested_model: r.get(5)?,
+                            backend_id: r.get(6)?,
+                            upstream_model: r.get(7)?,
+                            voice_in: r.get(8)?,
+                            voice_out: r.get(9)?,
+                            stream: r.get::<_, i64>(10)? != 0,
+                            status: r.get::<_, i64>(11)? as u16,
+                            ttft_ms: r.get::<_, Option<i64>>(12)?.map(|v| v as u64),
+                            total_ms: r.get::<_, i64>(13)? as u64,
+                            prompt_tokens: r.get::<_, Option<i64>>(14)?.map(|v| v as u64),
+                            completion_tokens: r.get::<_, Option<i64>>(15)?.map(|v| v as u64),
+                            error: r.get(16)?,
+                            has_body: r.get::<_, i64>(17)? != 0,
+                            backend_name: r.get(18)?,
+                        })
                     })
-                })
-                .map_err(|e| e.to_string())?
-                .filter_map(Result::ok)
-                .collect();
+                    .map_err(|e| e.to_string())?
+                    .filter_map(Result::ok)
+                    .collect()
+            };
+            let Some(last_id) = reqs.last().map(|r| r.id) else {
+                break;
+            };
+            cursor = last_id;
+            flushed_requests += reqs.len();
 
-            let mut astmt = conn
-                .prepare("SELECT id, ts, category, actor, message FROM audit_logs WHERE flushed = 0 ORDER BY id ASC")
-                .map_err(|e| e.to_string())?;
-            let audits: Vec<AuditLogEntry> = astmt
-                .query_map([], |r| {
-                    Ok(AuditLogEntry {
-                        id: r.get(0)?,
-                        ts: r.get(1)?,
-                        category: r.get(2)?,
-                        actor: r.get(3)?,
-                        message: r.get(4)?,
-                    })
-                })
-                .map_err(|e| e.to_string())?
-                .filter_map(Result::ok)
-                .collect();
-
-            (reqs, audits)
-        };
-
-        if !reqs.is_empty() {
             let mut by_day: BTreeMap<String, Vec<&RequestLogEntry>> = BTreeMap::new();
             for r in &reqs {
                 let day = date_bucket(&r.ts, &fallback_day);
@@ -585,6 +667,8 @@ impl TelemetryStore {
                     }
                 }
                 f.sync_data().map_err(|e| e.to_string())?;
+                // Mark flushed only after the day file is on disk. A crash in between replays the
+                // batch, so archive readers dedupe on `request_id`.
                 let conn = self
                     .scratch_conn
                     .lock()
@@ -599,6 +683,11 @@ impl TelemetryStore {
                 }
                 tx.commit().map_err(|e| e.to_string())?;
             }
+            if flushed_requests >= MAX_FLUSH_ROWS {
+                break;
+            }
+        }
+        if flushed_requests > 0 {
             if let Ok(conn) = self.scratch_conn.lock() {
                 let _ = conn.execute(
                     "DELETE FROM request_logs WHERE flushed = 1 AND id <= (
@@ -609,7 +698,37 @@ impl TelemetryStore {
             }
         }
 
-        if !audits.is_empty() {
+        let mut flushed_audits = 0usize;
+        let mut cursor: i64 = 0;
+        loop {
+            let audits: Vec<AuditLogEntry> = {
+                let conn = self
+                    .scratch_conn
+                    .lock()
+                    .map_err(|_| "scratch db lock poisoned".to_string())?;
+                let mut astmt = conn
+                    .prepare("SELECT id, ts, category, actor, message FROM audit_logs WHERE flushed = 0 AND id > ?1 ORDER BY id ASC LIMIT ?2")
+                    .map_err(|e| e.to_string())?;
+                astmt
+                    .query_map(params![cursor, FLUSH_BATCH as i64], |r| {
+                        Ok(AuditLogEntry {
+                            id: r.get(0)?,
+                            ts: r.get(1)?,
+                            category: r.get(2)?,
+                            actor: r.get(3)?,
+                            message: r.get(4)?,
+                        })
+                    })
+                    .map_err(|e| e.to_string())?
+                    .filter_map(Result::ok)
+                    .collect()
+            };
+            let Some(last_id) = audits.last().map(|a| a.id) else {
+                break;
+            };
+            cursor = last_id;
+            flushed_audits += audits.len();
+
             let mut by_day: BTreeMap<String, Vec<&AuditLogEntry>> = BTreeMap::new();
             for a in &audits {
                 let day = date_bucket(&a.ts, &fallback_day);
@@ -642,6 +761,11 @@ impl TelemetryStore {
                 }
                 tx.commit().map_err(|e| e.to_string())?;
             }
+            if flushed_audits >= MAX_FLUSH_ROWS {
+                break;
+            }
+        }
+        if flushed_audits > 0 {
             if let Ok(conn) = self.scratch_conn.lock() {
                 let _ = conn.execute(
                     "DELETE FROM audit_logs WHERE flushed = 1 AND id <= (
@@ -682,8 +806,8 @@ impl TelemetryStore {
 
         self.last_flush_unix.store(now.timestamp(), Ordering::Relaxed);
         Ok(FlushReport {
-            flushed_requests: reqs.len(),
-            flushed_audits: audits.len(),
+            flushed_requests,
+            flushed_audits,
             archived_files,
             flushed_at: now.to_rfc3339(),
         })
@@ -818,21 +942,114 @@ impl TelemetryStore {
             "uem_telemetry_dropped_writes_total {}\n",
             self.dropped_writes.load(Ordering::Relaxed)
         ));
+        out.push_str("# HELP uem_telemetry_failed_writes_total Scratch SQLite writes rejected after queueing\n");
+        out.push_str("# TYPE uem_telemetry_failed_writes_total counter\n");
+        out.push_str(&format!(
+            "uem_telemetry_failed_writes_total {}\n",
+            self.failed_writes.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP uem_scratch_body_bytes Bytes of captured bodies held in scratch SQLite\n");
+        out.push_str("# TYPE uem_scratch_body_bytes gauge\n");
+        out.push_str(&format!(
+            "uem_scratch_body_bytes {}\n",
+            self.body_bytes.load(Ordering::Relaxed)
+        ));
 
         out
     }
 }
 
+/// At most one `tracing::error!` line per 60 seconds for telemetry write failures.
+static LAST_WRITE_ERROR_SEC: AtomicI64 = AtomicI64::new(0);
+
+/// Counts a telemetry write failure and logs it with a rate limit. Every failure is counted, so a
+/// full `/scratch` is visible in `/metrics` even when the log stays quiet.
+fn note_write_failure(counter: &AtomicU64, what: &str, err: &str) {
+    counter.fetch_add(1, Ordering::Relaxed);
+    let now = Utc::now().timestamp();
+    let last = LAST_WRITE_ERROR_SEC.swap(now, Ordering::Relaxed);
+    if now.saturating_sub(last) >= 60 {
+        tracing::error!("{what} failed: {err}");
+    }
+}
+
+/// Deletes every captured body with `id <= cutoff`, marks those request rows body-less, and
+/// subtracts the freed bytes from the running byte budget.
+fn free_bodies_upto(conn: &Connection, cutoff: i64, body_bytes: &AtomicI64) -> Result<(), String> {
+    let freed = conn
+        .query_row(
+            "SELECT IFNULL(SUM(bytes), 0) FROM body_captures WHERE id <= ?1",
+            params![cutoff],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0);
+    if let Err(e) = conn.execute(
+        "UPDATE request_logs SET has_body = 0 WHERE request_id IN (
+            SELECT request_id FROM body_captures WHERE id <= ?1
+         )",
+        params![cutoff],
+    ) {
+        return Err(format!("mark evicted bodies: {e}"));
+    }
+    if let Err(e) = conn.execute("DELETE FROM body_captures WHERE id <= ?1", params![cutoff]) {
+        return Err(format!("delete evicted bodies: {e}"));
+    }
+    if freed > 0 {
+        body_bytes.fetch_sub(freed, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// Deletes the smallest prefix of the oldest captured bodies that brings the byte budget back into
+/// range. At most 256 rows are inspected per call. Returns `false` when nothing is left to delete.
+fn evict_oldest_bodies(
+    conn: &Connection,
+    body_bytes: &AtomicI64,
+    max_body_bytes: i64,
+) -> Result<bool, String> {
+    let held = body_bytes.load(Ordering::Relaxed);
+    let rows: Vec<(i64, i64)> = {
+        let mut stmt = match conn.prepare("SELECT id, bytes FROM body_captures ORDER BY id ASC LIMIT 256")
+        {
+            Ok(s) => s,
+            Err(e) => return Err(format!("select oldest bodies: {e}")),
+        };
+        match stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))) {
+            Ok(rows) => rows.filter_map(Result::ok).collect(),
+            Err(e) => return Err(format!("read oldest bodies: {e}")),
+        }
+    };
+    let mut freed = 0i64;
+    let mut cutoff = 0i64;
+    for (id, bytes) in rows {
+        freed += bytes.max(0);
+        cutoff = id;
+        if held - freed <= max_body_bytes {
+            break;
+        }
+    }
+    if cutoff <= 0 {
+        return Ok(false);
+    }
+    free_bodies_upto(conn, cutoff, body_bytes)?;
+    Ok(true)
+}
+
+/// Writes one request row and its captured body, if any, in one transaction. Enforces both scratch
+/// budgets: the number of stored bodies and their total bytes. Returns the database error text so
+/// the caller can count the failure instead of dropping it.
 fn write_request_row(
     conn: &Connection,
     entry: &RequestLogEntry,
     body: Option<&BodyCapture>,
     max_bodies: i64,
-) {
+    max_body_bytes: i64,
+    body_bytes: &AtomicI64,
+) -> Result<(), String> {
     let Ok(tx) = conn.unchecked_transaction() else {
-        return;
+        return Err("could not begin scratch transaction".to_string());
     };
-    let _ = tx.execute(
+    if let Err(e) = tx.execute(
         "INSERT OR REPLACE INTO request_logs
          (ts, request_id, client_name, endpoint, requested_model, backend_id, backend_name, upstream_model, voice_in, voice_out, stream, status, ttft_ms, total_ms, prompt_tokens, completion_tokens, error, has_body, flushed)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 0)",
@@ -856,13 +1073,27 @@ fn write_request_row(
             entry.error,
             body.is_some() as i64,
         ],
-    );
+    ) {
+        return Err(format!("insert request_logs: {e}"));
+    }
 
+    let mut evicted = false;
     if let Some(b) = body {
-        let _ = tx.execute(
+        let row_bytes = (b.raw_request.len() + b.rewritten_request.len() + b.raw_response.len())
+            as i64;
+        // A repeated write for the same `request_id` replaces the old row. Remove its bytes first
+        // so the budget does not drift upward.
+        let prior = tx
+            .query_row(
+                "SELECT bytes FROM body_captures WHERE request_id = ?1",
+                params![b.request_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0);
+        if let Err(e) = tx.execute(
             "INSERT OR REPLACE INTO body_captures
-             (request_id, ts, client_name, endpoint, requested_model, upstream_model, raw_request, rewritten_request, raw_response, status, ttft_ms, total_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+             (request_id, ts, client_name, endpoint, requested_model, upstream_model, raw_request, rewritten_request, raw_response, status, ttft_ms, total_ms, bytes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 b.request_id,
                 b.ts,
@@ -876,27 +1107,42 @@ fn write_request_row(
                 b.status as i64,
                 b.ttft_ms.map(|v| v as i64),
                 b.total_ms as i64,
+                row_bytes,
             ],
-        );
-        // Indexed O(log N) eviction instead of correlated NOT IN subquery
+        ) {
+            return Err(format!("insert body_captures: {e}"));
+        }
+        body_bytes.fetch_add(row_bytes - prior, Ordering::Relaxed);
+
+        // Count eviction: keep the newest `max_bodies` rows. Indexed O(log N) cutoff.
         if let Ok(cutoff_id) = tx.query_row(
             "SELECT id FROM body_captures ORDER BY id DESC LIMIT 1 OFFSET ?1",
             params![max_bodies],
             |r| r.get::<_, i64>(0),
         ) {
-            let _ = tx.execute(
-                "UPDATE request_logs SET has_body = 0 WHERE request_id IN (
-                    SELECT request_id FROM body_captures WHERE id <= ?1
-                 )",
-                params![cutoff_id],
-            );
-            let _ = tx.execute(
-                "DELETE FROM body_captures WHERE id <= ?1",
-                params![cutoff_id],
-            );
+            free_bodies_upto(&tx, cutoff_id, body_bytes)?;
+            evicted = true;
+        }
+        // Byte eviction: drop the oldest bodies until the byte budget holds. The round cap keeps
+        // one write from blocking the writer thread for long after a restart at a high budget.
+        let mut rounds = 0;
+        while body_bytes.load(Ordering::Relaxed) > max_body_bytes && rounds < 64 {
+            rounds += 1;
+            if !evict_oldest_bodies(&tx, body_bytes, max_body_bytes)? {
+                break;
+            }
+            evicted = true;
         }
     }
-    let _ = tx.commit();
+
+    if let Err(e) = tx.commit() {
+        return Err(format!("commit scratch write: {e}"));
+    }
+    if evicted {
+        // Return freed pages to the operating system. Not valid inside a transaction.
+        let _ = conn.execute_batch("PRAGMA incremental_vacuum;");
+    }
+    Ok(())
 }
 
 fn date_bucket(ts: &str, fallback: &str) -> String {
@@ -958,7 +1204,7 @@ mod tests {
         let logs = base.join("logs");
         let archive = base.join("archive");
         std::fs::create_dir_all(&scratch).unwrap();
-        let store = TelemetryStore::open(&scratch, &logs, &archive, 10).unwrap();
+        let store = TelemetryStore::open(&scratch, &logs, &archive, 10, 4 * 1024 * 1024).unwrap();
 
         let entry = RequestLogEntry {
             id: 0,
@@ -1030,16 +1276,131 @@ mod tests {
     }
 
     fn temp_store(tag: &str) -> (TelemetryStore, std::path::PathBuf) {
+        temp_store_with_budget(tag, 10, 4 * 1024 * 1024)
+    }
+
+    fn temp_store_with_budget(
+        tag: &str,
+        max_bodies: usize,
+        max_body_bytes: usize,
+    ) -> (TelemetryStore, std::path::PathBuf) {
         let base = std::env::temp_dir().join(format!("uem-{tag}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(base.join("scratch")).unwrap();
         let store = TelemetryStore::open(
             &base.join("scratch"),
             &base.join("logs"),
             &base.join("archive"),
-            10,
+            max_bodies,
+            max_body_bytes,
         )
         .unwrap();
         (store, base)
+    }
+
+    fn capture_for(entry: &RequestLogEntry, response: &str) -> BodyCapture {
+        BodyCapture {
+            request_id: entry.request_id.clone(),
+            ts: entry.ts.clone(),
+            client_name: entry.client_name.clone(),
+            endpoint: entry.endpoint.clone(),
+            requested_model: entry.requested_model.clone(),
+            upstream_model: entry.upstream_model.clone(),
+            raw_request: String::new(),
+            rewritten_request: String::new(),
+            raw_response: response.to_string(),
+            status: entry.status,
+            ttft_ms: entry.ttft_ms,
+            total_ms: entry.total_ms,
+        }
+    }
+
+    /// The byte budget must hold on its own: oversized captures go, newest first, before the file
+    /// system returns `SQLITE_FULL`.
+    #[test]
+    fn scratch_byte_budget_evicts_oldest_captures() {
+        let budget: i64 = 64 * 1024;
+        let (store, base) = temp_store_with_budget("bytes", 1000, budget as usize);
+        let payload = "x".repeat(20 * 1024);
+        let mut ids: Vec<String> = Vec::new();
+        for _ in 0..6 {
+            let entry = entry_for("alpha", 200, Some(5));
+            ids.push(entry.request_id.clone());
+            store.record_request(&entry, Some(capture_for(&entry, &payload)));
+        }
+        store.drain_pending_writes();
+
+        let held = store.body_bytes.load(Ordering::Relaxed);
+        assert!(held > 0, "budgeted store holds nothing");
+        assert!(
+            held <= budget,
+            "held {held} bytes over a {budget} byte budget"
+        );
+        assert!(store.get_body_capture(&ids[0]).is_none(), "oldest survived");
+        assert!(
+            store.get_body_capture(&ids[5]).is_some(),
+            "newest was evicted"
+        );
+        store.flush_and_archive(30).unwrap();
+        let rows = store.list_recent_requests(50, None);
+        assert_eq!(rows.len(), 6, "one request row per call");
+        let with_body = rows.iter().filter(|r| r.has_body).count();
+        assert_eq!(
+            with_body,
+            (held / (payload.len() as i64)) as usize,
+            "has_body flags did not follow eviction"
+        );
+        assert!(store
+            .render_prometheus()
+            .contains("uem_scratch_body_bytes"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A scratch write the database rejects is counted and exported, never dropped in silence.
+    #[test]
+    fn rejected_scratch_writes_are_counted() {
+        let (store, base) = temp_store("failed-writes");
+        let schemaless = rusqlite::Connection::open_in_memory().unwrap();
+        let entry = entry_for("alpha", 200, Some(5));
+        let res = write_request_row(
+            &schemaless,
+            &entry,
+            None,
+            10,
+            1024 * 1024,
+            &AtomicI64::new(0),
+        );
+        assert!(res.is_err(), "a schema-less database must reject the write");
+        let err = res.unwrap_err();
+        note_write_failure(
+            &store.failed_writes,
+            "telemetry: request row write",
+            &err,
+        );
+        assert_eq!(store.failed_writes.load(Ordering::Relaxed), 1);
+        assert!(store
+            .render_prometheus()
+            .contains("uem_telemetry_failed_writes_total 1"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Flush walks a backlog larger than one batch and marks every row flushed.
+    #[test]
+    fn flush_walks_backlogs_larger_than_one_batch() {
+        let (store, base) = temp_store("chunked-flush");
+        let n = FLUSH_BATCH + 250;
+        for _ in 0..n {
+            store.record_request(&entry_for("alpha", 200, Some(5)), None);
+        }
+        store.drain_pending_writes();
+
+        let rep = store.flush_and_archive(30).unwrap();
+        assert_eq!(rep.flushed_requests, n);
+        let again = store.flush_and_archive(30).unwrap();
+        assert_eq!(again.flushed_requests, 0);
+        let log = base.join("logs").join("requests-2026-12-09.jsonl");
+        let lines = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(lines.lines().count(), n);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Caller-supplied model strings must not grow the Prometheus label space without limit.
