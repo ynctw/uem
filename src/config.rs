@@ -14,6 +14,12 @@ pub struct RuntimeConfig {
     /// Byte budget for captured bodies held in `/scratch`. Keeps a full tmpfs from silently
     /// rejecting writes.
     pub scratch_max_body_bytes: usize,
+    /// Total timeout for one non-streaming upstream call. `0` disables it.
+    pub upstream_nonstream_timeout_secs: u64,
+    /// Socket read timeout for the shared upstream client. `0` disables it.
+    pub upstream_read_timeout_secs: u64,
+    /// Maximum concurrent streaming pumps.
+    pub max_inflight_streams: usize,
     pub poll_interval_seconds: u64,
     pub tls_cert_file: Option<PathBuf>,
     pub tls_key_file: Option<PathBuf>,
@@ -57,6 +63,12 @@ impl RuntimeConfig {
             scratch_max_body_bytes: (env_u64("UEM_SCRATCH_MAX_BODY_MB", 256).clamp(1, 4096)
                 * 1024
                 * 1024) as usize,
+            upstream_nonstream_timeout_secs: env_u64("UEM_UPSTREAM_NONSTREAM_TIMEOUT_SECS", 600)
+                .clamp(0, 86_400),
+            upstream_read_timeout_secs: env_u64("UEM_UPSTREAM_READ_TIMEOUT_SECS", 0)
+                .clamp(0, 86_400),
+            max_inflight_streams: env_u64("UEM_MAX_INFLIGHT_STREAMS", 256).clamp(1, 100_000)
+                as usize,
             poll_interval_seconds: env_u64("UEM_POLL_INTERVAL_SECONDS", 30),
             tls_cert_file: env_str("UEM_TLS_CERT_FILE").map(PathBuf::from),
             tls_key_file: env_str("UEM_TLS_KEY_FILE").map(PathBuf::from),
@@ -81,6 +93,9 @@ impl RuntimeConfig {
             archive_after_days: 30,
             scratch_max_bodies: 50,
             scratch_max_body_bytes: 2 * 1024 * 1024,
+            upstream_nonstream_timeout_secs: 600,
+            upstream_read_timeout_secs: 0,
+            max_inflight_streams: 32,
             poll_interval_seconds: 30,
             tls_cert_file: None,
             tls_key_file: None,

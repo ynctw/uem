@@ -331,6 +331,9 @@ impl TestEnv {
             login_semaphore: old.login_semaphore.clone(),
             inflight_streams: old.inflight_streams.clone(),
             inflight_notify: old.inflight_notify.clone(),
+            stream_slots: old.stream_slots.clone(),
+            draining: old.draining.clone(),
+            nonstream_timeout: old.nonstream_timeout,
         });
     }
 
@@ -352,7 +355,7 @@ impl TestEnv {
             2 * 1024 * 1024,
         )
         .unwrap();
-        let http = crate::tls::build_http_client(None::<&Path>).unwrap();
+        let http = crate::tls::build_http_client(None::<&Path>, None).unwrap();
 
         let backend = db
             .upsert_backend(
@@ -415,6 +418,9 @@ impl TestEnv {
             login_semaphore: Arc::new(Semaphore::new(4)),
             inflight_streams: Arc::new(AtomicUsize::new(0)),
             inflight_notify: Arc::new(Notify::new()),
+            stream_slots: Arc::new(Semaphore::new(32)),
+            draining: Arc::new(AtomicBool::new(false)),
+            nonstream_timeout: None,
         });
 
         Self {
