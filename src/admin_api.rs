@@ -3,7 +3,8 @@ use crate::auth::{
     verify_password, verify_session, SESSION_COOKIE_NAME,
 };
 use crate::db::{
-    ClientModelExposure, ClientProfile, DynamicSettings, ModelAlias, OwuConfig, VoiceAlias,
+    ClientModelExposure, ClientProfile, ConfigDb, DynamicSettings, ModelAlias, OwuConfig,
+    VoiceAlias,
 };
 use crate::discovery::poll_all_backends;
 use crate::owu::sync_open_webui;
@@ -151,6 +152,20 @@ fn rate_limited(wait_secs: u64) -> Response {
     resp
 }
 
+/// Runs one SQLite read or write on the blocking pool. `ConfigDb` guards its connection with a
+/// `std::sync::Mutex`. A query on a Tokio worker can park that worker for the whole lock wait, so
+/// admin handlers never touch the connection directly.
+async fn on_db<T, F>(db: &ConfigDb, f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&ConfigDb) -> Result<T, String> + Send + 'static,
+{
+    let db = db.clone();
+    tokio::task::spawn_blocking(move || f(&db))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
 // ---- Auth endpoints ----
 
 #[derive(Deserialize)]
@@ -184,7 +199,12 @@ pub async fn handle_login(
         return err(StatusCode::SERVICE_UNAVAILABLE, "login busy, retry later");
     };
 
-    let hash_opt = state.db.get_admin_password_hash(&req.username);
+    let lookup = req.username.clone();
+    let hash_opt =
+        match on_db(&state.db, move |db| Ok(db.get_admin_password_hash(&lookup))).await {
+            Ok(hash) => hash,
+            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e),
+        };
     let pw = req.password.clone();
     let ok = tokio::task::spawn_blocking(move || match hash_opt {
         Some(hash) => verify_password(&pw, &hash),
@@ -301,8 +321,17 @@ pub async fn handle_change_password(
         let Ok(_permit) = state.login_semaphore.clone().acquire_owned().await else {
             return err(StatusCode::SERVICE_UNAVAILABLE, "auth unavailable");
         };
-        let Some(cur_hash) = state.db.get_admin_password_hash(&target_user) else {
-            return err(StatusCode::NOT_FOUND, "user not found");
+        let cur_hash = {
+            let lookup = target_user.clone();
+            match on_db(&state.db, move |db| {
+                Ok(db.get_admin_password_hash(&lookup))
+            })
+            .await
+            {
+                Ok(Some(hash)) => hash,
+                Ok(None) => return err(StatusCode::NOT_FOUND, "user not found"),
+                Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e),
+            }
         };
         let valid = tokio::task::spawn_blocking(move || verify_password(&cur_pw, &cur_hash))
             .await
@@ -450,7 +479,8 @@ pub async fn handle_delete_backend(
         Ok(a) => a,
         Err(r) => return r,
     };
-    match state.db.delete_backend(&id) {
+    let target = id.clone();
+    match on_db(&state.db, move |db| db.delete_backend(&target)).await {
         Ok(true) => {
             state
                 .telemetry
@@ -497,7 +527,10 @@ pub async fn handle_list_aliases(
     if let Err(r) = require_admin(&state, &headers) {
         return r;
     }
-    Json(json!({ "aliases": state.db.list_model_aliases() })).into_response()
+    match on_db(&state.db, |db| Ok(db.list_model_aliases())).await {
+        Ok(aliases) => Json(json!({ "aliases": aliases })).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
 }
 
 pub async fn handle_upsert_alias(
@@ -534,7 +567,8 @@ pub async fn handle_delete_alias(
         Ok(a) => a,
         Err(r) => return r,
     };
-    match state.db.delete_model_alias(&id) {
+    let target = id.clone();
+    match on_db(&state.db, move |db| db.delete_model_alias(&target)).await {
         Ok(true) => {
             state
                 .telemetry
@@ -555,7 +589,10 @@ pub async fn handle_list_voice_aliases(
     if let Err(r) = require_admin(&state, &headers) {
         return r;
     }
-    Json(json!({ "voice_aliases": state.db.list_voice_aliases() })).into_response()
+    match on_db(&state.db, |db| Ok(db.list_voice_aliases())).await {
+        Ok(voice_aliases) => Json(json!({ "voice_aliases": voice_aliases })).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
 }
 
 pub async fn handle_upsert_voice_alias(
@@ -594,7 +631,8 @@ pub async fn handle_delete_voice_alias(
         Ok(a) => a,
         Err(r) => return r,
     };
-    match state.db.delete_voice_alias(&id) {
+    let target = id.clone();
+    match on_db(&state.db, move |db| db.delete_voice_alias(&target)).await {
         Ok(true) => {
             state
                 .telemetry
@@ -657,7 +695,8 @@ pub async fn handle_delete_client(
         Ok(a) => a,
         Err(r) => return r,
     };
-    match state.db.delete_client(&id) {
+    let target = id.clone();
+    match on_db(&state.db, move |db| db.delete_client(&target)).await {
         Ok(true) => {
             state
                 .telemetry
@@ -682,10 +721,14 @@ pub async fn handle_list_exposures(
     if let Err(r) = require_admin(&state, &headers) {
         return r;
     }
-    Json(json!({
-        "exposures": state.db.list_client_exposures(q.client_id.as_deref())
-    }))
-    .into_response()
+    match on_db(&state.db, move |db| {
+        Ok(db.list_client_exposures(q.client_id.as_deref()))
+    })
+    .await
+    {
+        Ok(exposures) => Json(json!({ "exposures": exposures })).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
 }
 
 pub async fn handle_upsert_exposure(
@@ -724,7 +767,8 @@ pub async fn handle_delete_exposure(
         Ok(a) => a,
         Err(r) => return r,
     };
-    match state.db.delete_client_exposure(&id) {
+    let target = id.clone();
+    match on_db(&state.db, move |db| db.delete_client_exposure(&target)).await {
         Ok(true) => {
             state
                 .telemetry
@@ -742,7 +786,10 @@ pub async fn handle_list_keys(State(state): State<Arc<AppState>>, headers: Heade
     if let Err(r) = require_admin(&state, &headers) {
         return r;
     }
-    Json(json!({ "keys": state.db.list_api_keys() })).into_response()
+    match on_db(&state.db, |db| Ok(db.list_api_keys())).await {
+        Ok(keys) => Json(json!({ "keys": keys })).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
 }
 
 #[derive(Deserialize)]
@@ -802,7 +849,8 @@ pub async fn handle_revoke_key(
         Ok(a) => a,
         Err(r) => return r,
     };
-    match state.db.revoke_api_key(&id) {
+    let target = id.clone();
+    match on_db(&state.db, move |db| db.revoke_api_key(&target)).await {
         Ok(true) => {
             state
                 .telemetry

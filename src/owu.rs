@@ -14,6 +14,14 @@ pub struct OwuSyncResult {
     pub message: String,
 }
 
+/// Writes the Open WebUI sync status on the blocking pool. The write also rebuilds the config
+/// snapshot, so it must not run on a Tokio worker.
+async fn record_sync_status(db: &ConfigDb, msg: &str) {
+    let db_c = db.clone();
+    let msg = msg.to_string();
+    let _ = tokio::task::spawn_blocking(move || db_c.update_owu_sync_status(&msg)).await;
+}
+
 /// Non-destructively syncs discovered context limits (`params.compact_token_threshold`)
 /// and optional capabilities into Open WebUI via `GET /api/v1/models/export` (fallback `/api/v1/models`)
 /// + `POST /api/v1/models/import`.
@@ -23,6 +31,11 @@ pub async fn sync_open_webui(
     telemetry: &TelemetryStore,
     actor: &str,
 ) -> Result<OwuSyncResult, String> {
+    // One sync at a time, shared with discovery. A second trigger returns at once instead of
+    // stacking a second import.
+    let Ok(_gate) = crate::discovery::POLL_GATE.try_lock() else {
+        return Err("a discovery pass or Open WebUI sync is already running".to_string());
+    };
     let cfg = db.get_owu_config();
     if cfg.base_url.trim().is_empty() || cfg.api_key.trim().is_empty() {
         return Err("Open WebUI base_url and api_key must be configured".to_string());
@@ -32,7 +45,7 @@ pub async fn sync_open_webui(
     let targets = collect_sync_targets(db, &cfg);
     if targets.is_empty() {
         let msg = "no models with known context_length to sync".to_string();
-        db.update_owu_sync_status(&msg);
+        record_sync_status(db, &msg).await;
         return Ok(OwuSyncResult {
             synced_count: 0,
             skipped_count: 0,
@@ -45,7 +58,7 @@ pub async fn sync_open_webui(
         Ok(v) => v,
         Err(e) => {
             telemetry.inc_owu_sync(false);
-            db.update_owu_sync_status(&e);
+            record_sync_status(db, &e).await;
             return Err(e);
         }
     };
@@ -124,26 +137,29 @@ pub async fn sync_open_webui(
 
     if !to_import.is_empty() {
         let import_url = format!("{base}/api/v1/models/import");
-        let resp = client
+        let post_res = client
             .post(&import_url)
             .bearer_auth(&cfg.api_key)
             .json(&json!({ "models": to_import }))
             .timeout(Duration::from_secs(15))
             .send()
-            .await
-            .map_err(|e| {
+            .await;
+        let resp = match post_res {
+            Ok(resp) => resp,
+            Err(e) => {
                 telemetry.inc_owu_sync(false);
                 let msg = format!("OWU POST /api/v1/models/import failed: {e}");
-                db.update_owu_sync_status(&msg);
-                msg
-            })?;
+                record_sync_status(db, &msg).await;
+                return Err(msg);
+            }
+        };
 
         if !resp.status().is_success() {
             let status = resp.status();
             let err_txt = resp.text().await.unwrap_or_default();
             telemetry.inc_owu_sync(false);
             let msg = format!("OWU import HTTP {status}: {err_txt}");
-            db.update_owu_sync_status(&msg);
+            record_sync_status(db, &msg).await;
             telemetry.record_audit("sync", actor, &msg);
             return Err(msg);
         }
@@ -154,7 +170,7 @@ pub async fn sync_open_webui(
         updated_models.len(),
         skipped_count
     );
-    db.update_owu_sync_status(&summary);
+    record_sync_status(db, &summary).await;
     telemetry.inc_owu_sync(true);
     if !updated_models.is_empty() {
         telemetry.record_audit(

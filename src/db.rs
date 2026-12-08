@@ -359,6 +359,7 @@ impl ConfigDb {
                 archive_after_days: 30,
                 poll_interval_seconds: 30,
             },
+            owu: Self::read_owu_config_locked(&conn),
             backends: vec![],
             discovered_models: vec![],
             discovered_voices: vec![],
@@ -883,10 +884,6 @@ impl ConfigDb {
             })
             .map_err(|e| e.to_string())?;
         Ok(rows.filter_map(Result::ok).collect())
-    }
-
-    pub fn list_backends(&self) -> Vec<Backend> {
-        self.snapshot().backends.clone()
     }
 
     pub fn get_backend(&self, id: &str) -> Option<Backend> {

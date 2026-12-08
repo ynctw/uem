@@ -41,6 +41,8 @@ pub enum MockBody {
 pub struct MockState {
     hits: AtomicUsize,
     status: AtomicU16,
+    /// Artificial answer delay, so a test can overlap two callers.
+    delay_ms: AtomicU64,
     body: Mutex<MockBody>,
     last_path: Mutex<String>,
     last_method: Mutex<String>,
@@ -117,6 +119,10 @@ async fn mock_handle(
         .collect();
 
     let status = StatusCode::from_u16(st.status.load(Ordering::Relaxed)).unwrap_or(StatusCode::OK);
+    let delay_ms = st.delay_ms.load(Ordering::Relaxed);
+    if delay_ms > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+    }
     let body = st.body.lock().unwrap().clone();
     match body {
         MockBody::Json(s) => (
@@ -170,6 +176,7 @@ impl MockUpstream {
         let st = Arc::new(MockState {
             hits: AtomicUsize::new(0),
             status: AtomicU16::new(status),
+            delay_ms: AtomicU64::new(0),
             body: Mutex::new(body),
             last_path: Mutex::new(String::new()),
             last_method: Mutex::new(String::new()),
@@ -199,6 +206,11 @@ impl MockUpstream {
 
     pub fn set_status(&self, status: u16) {
         self.state.status.store(status, Ordering::Relaxed);
+    }
+
+    /// Makes every later answer arrive `delay_ms` after the request.
+    pub fn set_delay_ms(&self, delay_ms: u64) {
+        self.state.delay_ms.store(delay_ms, Ordering::Relaxed);
     }
 
     pub fn set_body(&self, body: MockBody) {
