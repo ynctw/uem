@@ -7,6 +7,11 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+/// Single-flight gate for discovery passes and Open WebUI syncs. Every holder takes it with
+/// `try_lock` and skips its own work when another pass is already running, so N saved backends
+/// cannot start N fan-outs and N imports.
+pub(crate) static POLL_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn add_auth(req: reqwest::RequestBuilder, api_key: &Option<String>) -> reqwest::RequestBuilder {
     if let Some(k) = api_key.as_deref().filter(|s| !s.is_empty()) {
         req.bearer_auth(k)
@@ -44,12 +49,14 @@ fn infer_modality(backend_kind: &str, model_id: &str) -> String {
 }
 
 /// Polls a single backend (without reloading snapshot; caller reloads once per batch).
+/// `previous_models` is the stored discovery table, read once per cycle by the caller.
 /// Returns `true` if any model was added, removed, or changed its context length.
 async fn poll_backend_inner(
     client: &Client,
     db: &ConfigDb,
     telemetry: &TelemetryStore,
     backend: &Backend,
+    previous_models: &[DiscoveredModel],
 ) -> bool {
     if !backend.enabled {
         return false;
@@ -127,11 +134,10 @@ async fn poll_backend_inner(
         }
     }
 
-    let prev = db.list_discovered_models();
-    let prev_map: HashMap<String, Option<i64>> = prev
-        .into_iter()
+    let prev_map: HashMap<String, Option<i64>> = previous_models
+        .iter()
         .filter(|m| m.backend_id == backend.id)
-        .map(|m| (m.upstream_id, m.context_length))
+        .map(|m| (m.upstream_id.clone(), m.context_length))
         .collect();
 
     let mut discovered = Vec::with_capacity(items.len());
@@ -197,13 +203,19 @@ async fn poll_backend_inner(
 }
 
 /// Polls a single backend and reloads the config snapshot once (used after backend upsert).
+/// Skips the pass when another discovery pass already holds the gate.
 pub async fn poll_backend(
     client: &Client,
     db: &ConfigDb,
     telemetry: &TelemetryStore,
     backend: &Backend,
 ) -> bool {
-    let changed = poll_backend_inner(client, db, telemetry, backend).await;
+    let Ok(_gate) = POLL_GATE.try_lock() else {
+        tracing::debug!("discovery pass already running; skipped this backend poll");
+        return false;
+    };
+    let previous_models = db.list_discovered_models();
+    let changed = poll_backend_inner(client, db, telemetry, backend, &previous_models).await;
     let db_c = db.clone();
     let _ = tokio::task::spawn_blocking(move || db_c.reload_snapshot()).await;
     changed
@@ -286,11 +298,18 @@ async fn probe_tts_voices(client: &Client, backend: &Backend) -> Option<Vec<Stri
 }
 
 /// Polls all configured backends concurrently, reloads the snapshot once, and prunes stale Prometheus gauges.
+/// Skips the pass when another discovery pass or Open WebUI sync already holds the gate.
 pub async fn poll_all_backends(client: &Client, db: &ConfigDb, telemetry: &TelemetryStore) -> bool {
-    let backends = db.list_backends();
-    let futs = backends
+    let Ok(_gate) = POLL_GATE.try_lock() else {
+        tracing::debug!("discovery pass already running; skipped this cycle");
+        return false;
+    };
+    // Read the stored state from the lock-free snapshot instead of querying SQLite per backend.
+    let snap = db.snapshot();
+    let futs = snap
+        .backends
         .iter()
-        .map(|b| poll_backend_inner(client, db, telemetry, b));
+        .map(|b| poll_backend_inner(client, db, telemetry, b, &snap.discovered_models));
     let results = join_all(futs).await;
     let any_changed = results.into_iter().any(|c| c);
 
@@ -368,6 +387,7 @@ mod tests {
 
     #[test]
     fn extracts_context_from_all_backend_shapes() {
+
         assert_eq!(
             extract_context_from_model_json(&json!({"id": "m", "meta": {"n_ctx": 262144}})),
             Some(262144)
@@ -383,6 +403,23 @@ mod tests {
         assert_eq!(
             extract_context_from_model_json(&json!({"id": "m", "context_length": 32768})),
             Some(32768)
+        );
+    }
+
+    /// A second trigger while a pass runs skips the upstream instead of stacking a second fan-out.
+    #[tokio::test]
+    async fn poll_gate_coalesces_overlapping_polls() {
+        let env = crate::testutil::TestEnv::new().await;
+        env.mock.set_delay_ms(300);
+
+        let first = poll_all_backends(&env.state.http, &env.state.db, &env.state.telemetry);
+        let second = poll_all_backends(&env.state.http, &env.state.db, &env.state.telemetry);
+        let (_first_changed, _second_changed) = tokio::join!(first, second);
+
+        assert_eq!(
+            env.mock.hits(),
+            1,
+            "only one pass may reach the upstream"
         );
     }
 }

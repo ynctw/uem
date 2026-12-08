@@ -219,3 +219,18 @@ flags the operator typed on top. A rerun therefore never resets a flag the opera
   `UEM_BOOTSTRAP_LOG_SECRETS=1` to print the values as well; the compose example in this repository
   sets it. The file lives in `/data`, so a volume backup keeps it. Delete it after you copy the
   values.
+
+## Discovery, snapshots, and single-flight passes
+
+- The config snapshot holds backends, aliases, clients, exposures, discovery results, dynamic
+  settings, and the Open WebUI config. Reads of these never touch the SQLite connection. Both Open
+  WebUI writers reload the snapshot, so `get_owu_config` stays lock-free and current.
+- One pass runs at a time. `POLL_GATE` guards a full discovery cycle, a single-backend poll, and an
+  Open WebUI sync. A trigger that finds the gate busy skips its own work and logs one `DEBUG` line.
+  A skipped timer cycle runs again on the next interval. An explicit `POST /api/admin/owu/sync` that
+  finds the gate busy answers `502` with `a discovery pass or Open WebUI sync is already running`.
+- A discovery cycle reads the stored model list from the snapshot once. It does not query SQLite per
+  backend.
+- Admin handlers that read or write the config database run the query on the blocking pool. The
+  database keeps one connection behind a `std::sync::Mutex`, so a query on a Tokio worker can park
+  that worker.
