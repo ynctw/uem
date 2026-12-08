@@ -1,0 +1,32 @@
+FROM rust:1-slim-bookworm AS builder
+WORKDIR /app
+
+COPY Cargo.toml ./
+# Cache dependency build layer
+RUN mkdir -p src static \
+ && echo "fn main() {}" > src/main.rs \
+ && echo "<html></html>" > static/index.html \
+ && cargo build --release \
+ && rm -rf src static
+
+COPY src ./src
+COPY static ./static
+RUN touch src/main.rs && cargo build --release
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /app/target/release/uem /usr/local/bin/uem
+
+ENV UEM_LISTEN_ADDR=0.0.0.0:8090 \
+    UEM_DATA_DIR=/data \
+    UEM_SCRATCH_DIR=/scratch \
+    UEM_LOG_DIR=/logs \
+    UEM_ARCHIVE_DIR=/archive \
+    UEM_FLUSH_INTERVAL_MINUTES=720 \
+    UEM_ARCHIVE_AFTER_DAYS=30
+
+VOLUME ["/data", "/scratch", "/logs", "/archive"]
+EXPOSE 8090
+
+ENTRYPOINT ["/usr/local/bin/uem"]
+CMD ["serve"]

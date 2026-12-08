@@ -1,0 +1,7 @@
+target/
+.git/
+data/
+scratch/
+logs/
+archive/
+*.db

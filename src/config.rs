@@ -1,0 +1,63 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeConfig {
+    pub listen_addr: String,
+    pub data_dir: PathBuf,
+    pub scratch_dir: PathBuf,
+    pub log_dir: PathBuf,
+    pub archive_dir: PathBuf,
+    pub flush_interval_minutes: u64,
+    pub archive_after_days: u64,
+    pub scratch_max_bodies: usize,
+    pub poll_interval_seconds: u64,
+    pub tls_cert_file: Option<PathBuf>,
+    pub tls_key_file: Option<PathBuf>,
+    pub custom_ca_bundle: Option<PathBuf>,
+    pub admin_username: String,
+    pub admin_password: Option<String>,
+    pub metrics_bearer_token: Option<String>,
+}
+
+impl RuntimeConfig {
+    pub fn from_env() -> Self {
+        let env_str = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        let env_path = |k: &str, def: &str| {
+            env_str(k)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(def))
+        };
+        let env_u64 = |k: &str, def: u64| {
+            env_str(k)
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(def)
+        };
+
+        Self {
+            listen_addr: env_str("UEM_LISTEN_ADDR").unwrap_or_else(|| "0.0.0.0:8090".to_string()),
+            data_dir: env_path("UEM_DATA_DIR", "/data"),
+            scratch_dir: env_path("UEM_SCRATCH_DIR", "/scratch"),
+            log_dir: env_path("UEM_LOG_DIR", "/logs"),
+            archive_dir: env_path("UEM_ARCHIVE_DIR", "/archive"),
+            flush_interval_minutes: env_u64("UEM_FLUSH_INTERVAL_MINUTES", 720),
+            archive_after_days: env_u64("UEM_ARCHIVE_AFTER_DAYS", 30),
+            scratch_max_bodies: env_u64("UEM_SCRATCH_MAX_BODIES", 2000) as usize,
+            poll_interval_seconds: env_u64("UEM_POLL_INTERVAL_SECONDS", 30),
+            tls_cert_file: env_str("UEM_TLS_CERT_FILE").map(PathBuf::from),
+            tls_key_file: env_str("UEM_TLS_KEY_FILE").map(PathBuf::from),
+            custom_ca_bundle: env_str("UEM_CUSTOM_CA_BUNDLE").map(PathBuf::from),
+            admin_username: env_str("UEM_ADMIN_USER").unwrap_or_else(|| "admin".to_string()),
+            admin_password: env_str("UEM_ADMIN_PASSWORD"),
+            metrics_bearer_token: env_str("UEM_METRICS_TOKEN"),
+        }
+    }
+
+    pub fn ensure_dirs(&self) -> std::io::Result<()> {
+        std::fs::create_dir_all(&self.data_dir)?;
+        std::fs::create_dir_all(&self.scratch_dir)?;
+        std::fs::create_dir_all(&self.log_dir)?;
+        std::fs::create_dir_all(&self.archive_dir)?;
+        Ok(())
+    }
+}

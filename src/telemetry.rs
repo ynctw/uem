@@ -1,0 +1,684 @@
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::sync::broadcast;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RequestLogEntry {
+    pub id: i64,
+    pub ts: String,
+    pub request_id: String,
+    pub client_name: String,
+    pub endpoint: String,
+    pub requested_model: String,
+    pub backend_id: String,
+    pub upstream_model: String,
+    pub voice_in: Option<String>,
+    pub voice_out: Option<String>,
+    pub stream: bool,
+    pub status: u16,
+    pub ttft_ms: Option<u64>,
+    pub total_ms: u64,
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub error: Option<String>,
+    pub has_body: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BodyCapture {
+    pub request_id: String,
+    pub ts: String,
+    pub client_name: String,
+    pub endpoint: String,
+    pub requested_model: String,
+    pub upstream_model: String,
+    pub raw_request: String,
+    pub rewritten_request: String,
+    pub raw_response: String,
+    pub status: u16,
+    pub ttft_ms: Option<u64>,
+    pub total_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditLogEntry {
+    pub id: i64,
+    pub ts: String,
+    pub category: String, // health | sync | admin | flush
+    pub actor: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FlushReport {
+    pub flushed_requests: usize,
+    pub flushed_audits: usize,
+    pub archived_files: usize,
+    pub flushed_at: String,
+}
+
+#[derive(Default)]
+struct MetricsState {
+    requests: HashMap<(String, String, String, String, u16), u64>,
+    prompt_tokens: HashMap<(String, String, String), u64>,
+    completion_tokens: HashMap<(String, String, String), u64>,
+    duration_ms_sum: HashMap<(String, String, String), u64>,
+    duration_count: HashMap<(String, String, String), u64>,
+    ttft_ms_sum: HashMap<(String, String, String), u64>,
+    ttft_count: HashMap<(String, String, String), u64>,
+    backend_up: HashMap<(String, String), i64>,
+    model_context: HashMap<(String, String), i64>,
+}
+
+#[derive(Clone)]
+pub struct TelemetryStore {
+    scratch_conn: Arc<Mutex<Connection>>,
+    log_dir: PathBuf,
+    archive_dir: PathBuf,
+    scratch_max_bodies: usize,
+    live_tx: broadcast::Sender<BodyCapture>,
+    metrics: Arc<Mutex<MetricsState>>,
+    owu_sync_ok: Arc<AtomicU64>,
+    owu_sync_err: Arc<AtomicU64>,
+    last_flush_unix: Arc<AtomicI64>,
+}
+
+impl TelemetryStore {
+    pub fn open(
+        scratch_dir: &Path,
+        log_dir: &Path,
+        archive_dir: &Path,
+        scratch_max_bodies: usize,
+    ) -> Result<Self, String> {
+        let db_path = scratch_dir.join("telemetry.db");
+        let conn = Connection::open(&db_path).map_err(|e| format!("open scratch telemetry db: {e}"))?;
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA busy_timeout = 5000;
+
+            CREATE TABLE IF NOT EXISTS request_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                request_id TEXT NOT NULL UNIQUE,
+                client_name TEXT NOT NULL,
+                endpoint TEXT NOT NULL,
+                requested_model TEXT NOT NULL,
+                backend_id TEXT NOT NULL,
+                upstream_model TEXT NOT NULL,
+                voice_in TEXT,
+                voice_out TEXT,
+                stream INTEGER NOT NULL,
+                status INTEGER NOT NULL,
+                ttft_ms INTEGER,
+                total_ms INTEGER NOT NULL,
+                prompt_tokens INTEGER,
+                completion_tokens INTEGER,
+                error TEXT,
+                has_body INTEGER NOT NULL DEFAULT 0,
+                flushed INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS body_captures (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                request_id TEXT NOT NULL UNIQUE,
+                ts TEXT NOT NULL,
+                client_name TEXT NOT NULL,
+                endpoint TEXT NOT NULL,
+                requested_model TEXT NOT NULL,
+                upstream_model TEXT NOT NULL,
+                raw_request TEXT NOT NULL,
+                rewritten_request TEXT NOT NULL,
+                raw_response TEXT NOT NULL,
+                status INTEGER NOT NULL,
+                ttft_ms INTEGER,
+                total_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS audit_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                category TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                message TEXT NOT NULL,
+                flushed INTEGER NOT NULL DEFAULT 0
+            );
+            ",
+        )
+        .map_err(|e| format!("init telemetry schema: {e}"))?;
+
+        let (live_tx, _) = broadcast::channel(256);
+
+        Ok(Self {
+            scratch_conn: Arc::new(Mutex::new(conn)),
+            log_dir: log_dir.to_path_buf(),
+            archive_dir: archive_dir.to_path_buf(),
+            scratch_max_bodies,
+            live_tx,
+            metrics: Arc::new(Mutex::new(MetricsState::default())),
+            owu_sync_ok: Arc::new(AtomicU64::new(0)),
+            owu_sync_err: Arc::new(AtomicU64::new(0)),
+            last_flush_unix: Arc::new(AtomicI64::new(0)),
+        })
+    }
+
+    pub fn subscribe_live(&self) -> broadcast::Receiver<BodyCapture> {
+        self.live_tx.subscribe()
+    }
+
+    pub fn record_request(&self, entry: &RequestLogEntry, body: Option<BodyCapture>) {
+        // Update Prometheus atomics/maps
+        {
+            let mut m = self.metrics.lock().unwrap();
+            *m.requests
+                .entry((
+                    entry.client_name.clone(),
+                    entry.backend_id.clone(),
+                    entry.requested_model.clone(),
+                    entry.endpoint.clone(),
+                    entry.status,
+                ))
+                .or_insert(0) += 1;
+            let k = (
+                entry.client_name.clone(),
+                entry.backend_id.clone(),
+                entry.requested_model.clone(),
+            );
+            *m.duration_ms_sum.entry(k.clone()).or_insert(0) += entry.total_ms;
+            *m.duration_count.entry(k.clone()).or_insert(0) += 1;
+            if let Some(ttft) = entry.ttft_ms {
+                *m.ttft_ms_sum.entry(k.clone()).or_insert(0) += ttft;
+                *m.ttft_count.entry(k.clone()).or_insert(0) += 1;
+            }
+            if let Some(pt) = entry.prompt_tokens {
+                *m.prompt_tokens.entry(k.clone()).or_insert(0) += pt;
+            }
+            if let Some(ct) = entry.completion_tokens {
+                *m.completion_tokens.entry(k).or_insert(0) += ct;
+            }
+        }
+
+        // Write to /scratch/telemetry.db (RAM disk)
+        {
+            let conn = self.scratch_conn.lock().unwrap();
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO request_logs
+                 (ts, request_id, client_name, endpoint, requested_model, backend_id, upstream_model, voice_in, voice_out, stream, status, ttft_ms, total_ms, prompt_tokens, completion_tokens, error, has_body, flushed)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 0)",
+                params![
+                    entry.ts,
+                    entry.request_id,
+                    entry.client_name,
+                    entry.endpoint,
+                    entry.requested_model,
+                    entry.backend_id,
+                    entry.upstream_model,
+                    entry.voice_in,
+                    entry.voice_out,
+                    entry.stream as i64,
+                    entry.status as i64,
+                    entry.ttft_ms.map(|v| v as i64),
+                    entry.total_ms as i64,
+                    entry.prompt_tokens.map(|v| v as i64),
+                    entry.completion_tokens.map(|v| v as i64),
+                    entry.error,
+                    body.is_some() as i64,
+                ],
+            );
+
+            if let Some(ref b) = body {
+                let _ = conn.execute(
+                    "INSERT OR REPLACE INTO body_captures
+                     (request_id, ts, client_name, endpoint, requested_model, upstream_model, raw_request, rewritten_request, raw_response, status, ttft_ms, total_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    params![
+                        b.request_id,
+                        b.ts,
+                        b.client_name,
+                        b.endpoint,
+                        b.requested_model,
+                        b.upstream_model,
+                        b.raw_request,
+                        b.rewritten_request,
+                        b.raw_response,
+                        b.status as i64,
+                        b.ttft_ms.map(|v| v as i64),
+                        b.total_ms as i64,
+                    ],
+                );
+                // Enforce scratch ring-buffer cap
+                let max_b = self.scratch_max_bodies as i64;
+                let _ = conn.execute(
+                    "DELETE FROM body_captures WHERE id NOT IN (SELECT id FROM body_captures ORDER BY id DESC LIMIT ?1)",
+                    params![max_b],
+                );
+            }
+        }
+
+        if let Some(b) = body {
+            let _ = self.live_tx.send(b);
+        }
+    }
+
+    pub fn record_audit(&self, category: &str, actor: &str, message: &str) {
+        let ts = Utc::now().to_rfc3339();
+        let conn = self.scratch_conn.lock().unwrap();
+        let _ = conn.execute(
+            "INSERT INTO audit_logs (ts, category, actor, message, flushed) VALUES (?1, ?2, ?3, ?4, 0)",
+            params![ts, category, actor, message],
+        );
+    }
+
+    pub fn set_backend_gauge(&self, backend_name: &str, kind: &str, up: bool) {
+        let mut m = self.metrics.lock().unwrap();
+        m.backend_up
+            .insert((backend_name.to_string(), kind.to_string()), if up { 1 } else { 0 });
+    }
+
+    pub fn set_model_context_gauge(&self, backend_name: &str, model: &str, ctx: i64) {
+        let mut m = self.metrics.lock().unwrap();
+        m.model_context
+            .insert((backend_name.to_string(), model.to_string()), ctx);
+    }
+
+    pub fn inc_owu_sync(&self, ok: bool) {
+        if ok {
+            self.owu_sync_ok.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.owu_sync_err.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn list_recent_requests(&self, limit: usize, client: Option<&str>) -> Vec<RequestLogEntry> {
+        let conn = self.scratch_conn.lock().unwrap();
+        let sql = if client.is_some() {
+            "SELECT id, ts, request_id, client_name, endpoint, requested_model, backend_id, upstream_model, voice_in, voice_out, stream, status, ttft_ms, total_ms, prompt_tokens, completion_tokens, error, has_body
+             FROM request_logs WHERE client_name = ?1 ORDER BY id DESC LIMIT ?2"
+        } else {
+            "SELECT id, ts, request_id, client_name, endpoint, requested_model, backend_id, upstream_model, voice_in, voice_out, stream, status, ttft_ms, total_ms, prompt_tokens, completion_tokens, error, has_body
+             FROM request_logs ORDER BY id DESC LIMIT ?1"
+        };
+        let mut stmt = conn.prepare(sql).unwrap();
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<RequestLogEntry> {
+            Ok(RequestLogEntry {
+                id: r.get(0)?,
+                ts: r.get(1)?,
+                request_id: r.get(2)?,
+                client_name: r.get(3)?,
+                endpoint: r.get(4)?,
+                requested_model: r.get(5)?,
+                backend_id: r.get(6)?,
+                upstream_model: r.get(7)?,
+                voice_in: r.get(8)?,
+                voice_out: r.get(9)?,
+                stream: r.get::<_, i64>(10)? != 0,
+                status: r.get::<_, i64>(11)? as u16,
+                ttft_ms: r.get::<_, Option<i64>>(12)?.map(|v| v as u64),
+                total_ms: r.get::<_, i64>(13)? as u64,
+                prompt_tokens: r.get::<_, Option<i64>>(14)?.map(|v| v as u64),
+                completion_tokens: r.get::<_, Option<i64>>(15)?.map(|v| v as u64),
+                error: r.get(16)?,
+                has_body: r.get::<_, i64>(17)? != 0,
+            })
+        };
+        if let Some(c) = client {
+            stmt.query_map(params![c, limit as i64], map_row)
+                .unwrap()
+                .filter_map(Result::ok)
+                .collect()
+        } else {
+            stmt.query_map(params![limit as i64], map_row)
+                .unwrap()
+                .filter_map(Result::ok)
+                .collect()
+        }
+    }
+
+    pub fn get_body_capture(&self, request_id: &str) -> Option<BodyCapture> {
+        let conn = self.scratch_conn.lock().unwrap();
+        conn.query_row(
+            "SELECT request_id, ts, client_name, endpoint, requested_model, upstream_model, raw_request, rewritten_request, raw_response, status, ttft_ms, total_ms
+             FROM body_captures WHERE request_id = ?1",
+            params![request_id],
+            |r| {
+                Ok(BodyCapture {
+                    request_id: r.get(0)?,
+                    ts: r.get(1)?,
+                    client_name: r.get(2)?,
+                    endpoint: r.get(3)?,
+                    requested_model: r.get(4)?,
+                    upstream_model: r.get(5)?,
+                    raw_request: r.get(6)?,
+                    rewritten_request: r.get(7)?,
+                    raw_response: r.get(8)?,
+                    status: r.get::<_, i64>(9)? as u16,
+                    ttft_ms: r.get::<_, Option<i64>>(10)?.map(|v| v as u64),
+                    total_ms: r.get::<_, i64>(11)? as u64,
+                })
+            },
+        )
+        .ok()
+    }
+
+    pub fn list_recent_audits(&self, limit: usize) -> Vec<AuditLogEntry> {
+        let conn = self.scratch_conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id, ts, category, actor, message FROM audit_logs ORDER BY id DESC LIMIT ?1")
+            .unwrap();
+        stmt.query_map(params![limit as i64], |r| {
+            Ok(AuditLogEntry {
+                id: r.get(0)?,
+                ts: r.get(1)?,
+                category: r.get(2)?,
+                actor: r.get(3)?,
+                message: r.get(4)?,
+            })
+        })
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect()
+    }
+
+    /// Flushes unflushed stats and audit rows from /scratch/telemetry.db to daily JSONL
+    /// files in `log_dir`, then compresses files older than `archive_after_days` into
+    /// `archive_dir` as `.jsonl.zst`.
+    pub fn flush_and_archive(&self, archive_after_days: u64) -> Result<FlushReport, String> {
+        let now = Utc::now();
+        let day_tag = now.format("%Y-%m-%d").to_string();
+        std::fs::create_dir_all(&self.log_dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&self.archive_dir).map_err(|e| e.to_string())?;
+
+        let (reqs, audits) = {
+            let conn = self.scratch_conn.lock().unwrap();
+            let mut rstmt = conn
+                .prepare(
+                    "SELECT id, ts, request_id, client_name, endpoint, requested_model, backend_id, upstream_model, voice_in, voice_out, stream, status, ttft_ms, total_ms, prompt_tokens, completion_tokens, error, has_body
+                     FROM request_logs WHERE flushed = 0 ORDER BY id ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let reqs: Vec<RequestLogEntry> = rstmt
+                .query_map([], |r| {
+                    Ok(RequestLogEntry {
+                        id: r.get(0)?,
+                        ts: r.get(1)?,
+                        request_id: r.get(2)?,
+                        client_name: r.get(3)?,
+                        endpoint: r.get(4)?,
+                        requested_model: r.get(5)?,
+                        backend_id: r.get(6)?,
+                        upstream_model: r.get(7)?,
+                        voice_in: r.get(8)?,
+                        voice_out: r.get(9)?,
+                        stream: r.get::<_, i64>(10)? != 0,
+                        status: r.get::<_, i64>(11)? as u16,
+                        ttft_ms: r.get::<_, Option<i64>>(12)?.map(|v| v as u64),
+                        total_ms: r.get::<_, i64>(13)? as u64,
+                        prompt_tokens: r.get::<_, Option<i64>>(14)?.map(|v| v as u64),
+                        completion_tokens: r.get::<_, Option<i64>>(15)?.map(|v| v as u64),
+                        error: r.get(16)?,
+                        has_body: r.get::<_, i64>(17)? != 0,
+                    })
+                })
+                .map_err(|e| e.to_string())?
+                .filter_map(Result::ok)
+                .collect();
+
+            let mut astmt = conn
+                .prepare("SELECT id, ts, category, actor, message FROM audit_logs WHERE flushed = 0 ORDER BY id ASC")
+                .map_err(|e| e.to_string())?;
+            let audits: Vec<AuditLogEntry> = astmt
+                .query_map([], |r| {
+                    Ok(AuditLogEntry {
+                        id: r.get(0)?,
+                        ts: r.get(1)?,
+                        category: r.get(2)?,
+                        actor: r.get(3)?,
+                        message: r.get(4)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?
+                .filter_map(Result::ok)
+                .collect();
+
+            (reqs, audits)
+        };
+
+        if !reqs.is_empty() {
+            let p = self.log_dir.join(format!("requests-{day_tag}.jsonl"));
+            let mut f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&p)
+                .map_err(|e| e.to_string())?;
+            for r in &reqs {
+                writeln!(f, "{}", serde_json::to_string(r).unwrap()).map_err(|e| e.to_string())?;
+            }
+            let max_id = reqs.last().unwrap().id;
+            let conn = self.scratch_conn.lock().unwrap();
+            let _ = conn.execute(
+                "UPDATE request_logs SET flushed = 1 WHERE id <= ?1",
+                params![max_id],
+            );
+            // Keep last 10,000 rows in scratch for fast GUI queries
+            let _ = conn.execute(
+                "DELETE FROM request_logs WHERE flushed = 1 AND id NOT IN (SELECT id FROM request_logs ORDER BY id DESC LIMIT 10000)",
+                [],
+            );
+        }
+
+        if !audits.is_empty() {
+            let p = self.log_dir.join(format!("audit-{day_tag}.jsonl"));
+            let mut f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&p)
+                .map_err(|e| e.to_string())?;
+            for a in &audits {
+                writeln!(f, "{}", serde_json::to_string(a).unwrap()).map_err(|e| e.to_string())?;
+            }
+            let max_id = audits.last().unwrap().id;
+            let conn = self.scratch_conn.lock().unwrap();
+            let _ = conn.execute(
+                "UPDATE audit_logs SET flushed = 1 WHERE id <= ?1",
+                params![max_id],
+            );
+        }
+
+        // Archive .jsonl files older than `archive_after_days` into archive_dir as .jsonl.zst
+        let cutoff = now - ChronoDuration::days(archive_after_days as i64);
+        let mut archived_files = 0usize;
+        if let Ok(entries) = std::fs::read_dir(&self.log_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else { continue };
+                let Ok(modified) = meta.modified() else { continue };
+                let mod_dt: DateTime<Utc> = modified.into();
+                if mod_dt < cutoff {
+                    let fname = path.file_name().unwrap().to_string_lossy();
+                    let out_path = self.archive_dir.join(format!("{fname}.zst"));
+                    if let Ok(bytes) = std::fs::read(&path) {
+                        if let Ok(compressed) = zstd::encode_all(&bytes[..], 3) {
+                            if std::fs::write(&out_path, compressed).is_ok() {
+                                let _ = std::fs::remove_file(&path);
+                                archived_files += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        self.last_flush_unix.store(now.timestamp(), Ordering::Relaxed);
+        Ok(FlushReport {
+            flushed_requests: reqs.len(),
+            flushed_audits: audits.len(),
+            archived_files,
+            flushed_at: now.to_rfc3339(),
+        })
+    }
+
+    pub fn render_prometheus(&self) -> String {
+        let m = self.metrics.lock().unwrap();
+        let mut out = String::with_capacity(4096);
+
+        out.push_str("# HELP uem_requests_total Total inference requests handled by UEM\n");
+        out.push_str("# TYPE uem_requests_total counter\n");
+        for ((client, backend, model, endpoint, status), val) in &m.requests {
+            out.push_str(&format!(
+                "uem_requests_total{{client=\"{}\",backend=\"{}\",model=\"{}\",endpoint=\"{}\",status=\"{}\"}} {}\n",
+                esc(client), esc(backend), esc(model), esc(endpoint), status, val
+            ));
+        }
+
+        out.push_str("# HELP uem_tokens_total Total tokens processed\n");
+        out.push_str("# TYPE uem_tokens_total counter\n");
+        for ((client, backend, model), val) in &m.prompt_tokens {
+            out.push_str(&format!(
+                "uem_tokens_total{{client=\"{}\",backend=\"{}\",model=\"{}\",type=\"prompt\"}} {}\n",
+                esc(client), esc(backend), esc(model), val
+            ));
+        }
+        for ((client, backend, model), val) in &m.completion_tokens {
+            out.push_str(&format!(
+                "uem_tokens_total{{client=\"{}\",backend=\"{}\",model=\"{}\",type=\"completion\"}} {}\n",
+                esc(client), esc(backend), esc(model), val
+            ));
+        }
+
+        out.push_str("# HELP uem_request_duration_ms_sum Sum of request durations in ms\n");
+        out.push_str("# TYPE uem_request_duration_ms_sum counter\n");
+        for ((client, backend, model), val) in &m.duration_ms_sum {
+            out.push_str(&format!(
+                "uem_request_duration_ms_sum{{client=\"{}\",backend=\"{}\",model=\"{}\"}} {}\n",
+                esc(client), esc(backend), esc(model), val
+            ));
+        }
+        out.push_str("# HELP uem_request_duration_ms_count Count of timed requests\n");
+        out.push_str("# TYPE uem_request_duration_ms_count counter\n");
+        for ((client, backend, model), val) in &m.duration_count {
+            out.push_str(&format!(
+                "uem_request_duration_ms_count{{client=\"{}\",backend=\"{}\",model=\"{}\"}} {}\n",
+                esc(client), esc(backend), esc(model), val
+            ));
+        }
+
+        out.push_str("# HELP uem_ttft_ms_sum Sum of TTFT in ms\n");
+        out.push_str("# TYPE uem_ttft_ms_sum counter\n");
+        for ((client, backend, model), val) in &m.ttft_ms_sum {
+            out.push_str(&format!(
+                "uem_ttft_ms_sum{{client=\"{}\",backend=\"{}\",model=\"{}\"}} {}\n",
+                esc(client), esc(backend), esc(model), val
+            ));
+        }
+        out.push_str("# HELP uem_ttft_ms_count Count of TTFT observations\n");
+        out.push_str("# TYPE uem_ttft_ms_count counter\n");
+        for ((client, backend, model), val) in &m.ttft_count {
+            out.push_str(&format!(
+                "uem_ttft_ms_count{{client=\"{}\",backend=\"{}\",model=\"{}\"}} {}\n",
+                esc(client), esc(backend), esc(model), val
+            ));
+        }
+
+        out.push_str("# HELP uem_backend_up Backend reachability (1=up, 0=down)\n");
+        out.push_str("# TYPE uem_backend_up gauge\n");
+        for ((backend, kind), val) in &m.backend_up {
+            out.push_str(&format!(
+                "uem_backend_up{{backend=\"{}\",kind=\"{}\"}} {}\n",
+                esc(backend), esc(kind), val
+            ));
+        }
+
+        out.push_str("# HELP uem_model_context_tokens Detected context window per model\n");
+        out.push_str("# TYPE uem_model_context_tokens gauge\n");
+        for ((backend, model), val) in &m.model_context {
+            out.push_str(&format!(
+                "uem_model_context_tokens{{backend=\"{}\",model=\"{}\"}} {}\n",
+                esc(backend), esc(model), val
+            ));
+        }
+
+        out.push_str("# HELP uem_owu_sync_total Open WebUI sync outcomes\n");
+        out.push_str("# TYPE uem_owu_sync_total counter\n");
+        out.push_str(&format!(
+            "uem_owu_sync_total{{status=\"ok\"}} {}\n",
+            self.owu_sync_ok.load(Ordering::Relaxed)
+        ));
+        out.push_str(&format!(
+            "uem_owu_sync_total{{status=\"error\"}} {}\n",
+            self.owu_sync_err.load(Ordering::Relaxed)
+        ));
+
+        out.push_str("# HELP uem_scratch_flush_last_timestamp_seconds Unix timestamp of last scratch flush\n");
+        out.push_str("# TYPE uem_scratch_flush_last_timestamp_seconds gauge\n");
+        out.push_str(&format!(
+            "uem_scratch_flush_last_timestamp_seconds {}\n",
+            self.last_flush_unix.load(Ordering::Relaxed)
+        ));
+
+        out
+    }
+}
+
+fn esc(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scratch_flush_and_prometheus_work() {
+        let base = std::env::temp_dir().join(format!("uem-test-{}", uuid::Uuid::new_v4()));
+        let scratch = base.join("scratch");
+        let logs = base.join("logs");
+        let archive = base.join("archive");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let store = TelemetryStore::open(&scratch, &logs, &archive, 10).unwrap();
+
+        let entry = RequestLogEntry {
+            id: 0,
+            ts: Utc::now().to_rfc3339(),
+            request_id: "req-1".into(),
+            client_name: "owu".into(),
+            endpoint: "/v1/chat/completions".into(),
+            requested_model: "flash-next".into(),
+            backend_id: "basalt-5090".into(),
+            upstream_model: "Qwen3.8-Flash-Next-Q6_K".into(),
+            voice_in: None,
+            voice_out: None,
+            stream: true,
+            status: 200,
+            ttft_ms: Some(42),
+            total_ms: 500,
+            prompt_tokens: Some(128),
+            completion_tokens: Some(64),
+            error: None,
+            has_body: false,
+        };
+        store.record_request(&entry, None);
+        store.set_backend_gauge("basalt-5090", "basalt", true);
+        store.set_model_context_gauge("basalt-5090", "Qwen3.8-Flash-Next-Q6_K", 262144);
+
+        let rep = store.flush_and_archive(30).unwrap();
+        assert_eq!(rep.flushed_requests, 1);
+
+        let prom = store.render_prometheus();
+        assert!(prom.contains("uem_requests_total"));
+        assert!(prom.contains("uem_model_context_tokens"));
+        assert!(prom.contains("262144"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

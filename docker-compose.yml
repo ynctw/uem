@@ -1,0 +1,32 @@
+services:
+  uem:
+    build: .
+    container_name: uem
+    restart: unless-stopped
+    ports:
+      - "8090:8090"
+    environment:
+      UEM_LISTEN_ADDR: "0.0.0.0:8090"
+      UEM_DATA_DIR: "/data"
+      UEM_SCRATCH_DIR: "/scratch"
+      UEM_LOG_DIR: "/logs"
+      UEM_ARCHIVE_DIR: "/archive"
+      UEM_FLUSH_INTERVAL_MINUTES: "720"   # 12 hours
+      UEM_ARCHIVE_AFTER_DAYS: "30"
+      UEM_SCRATCH_MAX_BODIES: "2000"
+      UEM_POLL_INTERVAL_SECONDS: "30"
+      UEM_ADMIN_USER: "admin"
+      # UEM_ADMIN_PASSWORD: "change-me-strong-password"
+      # Optional custom lab TLS (mount certs below):
+      # UEM_TLS_CERT_FILE: "/certs/uem.crt"
+      # UEM_TLS_KEY_FILE: "/certs/uem.key"
+      # UEM_CUSTOM_CA_BUNDLE: "/certs/lab-root-ca.pem"
+      # Optional Prometheus scrape token:
+      # UEM_METRICS_TOKEN: "prometheus-secret"
+    tmpfs:
+      - /scratch:size=512M,mode=1777
+    volumes:
+      - ./data:/data
+      - ./logs:/logs
+      - ./archive:/archive
+      # - ./certs:/certs:ro

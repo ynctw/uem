@@ -1,0 +1,9 @@
+/target
+/data
+/scratch
+/logs
+/archive
+*.db
+*.db-shm
+*.db-wal
+.env
