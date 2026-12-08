@@ -20,7 +20,7 @@ use axum::{
 use clap::{Parser, Subcommand};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Notify, Semaphore};
@@ -120,7 +120,9 @@ async fn run_server() -> Result<(), String> {
         cfg.scratch_max_bodies,
         cfg.scratch_max_body_bytes,
     )?;
-    let http = tls::build_http_client(cfg.custom_ca_bundle.as_deref())?;
+    let read_timeout = (cfg.upstream_read_timeout_secs > 0)
+        .then(|| Duration::from_secs(cfg.upstream_read_timeout_secs));
+    let http = tls::build_http_client(cfg.custom_ca_bundle.as_deref(), read_timeout)?;
     let router: Arc<dyn traits::RouteResolver> =
         Arc::new(proxy::DeterministicRouteResolver { db: db.clone() });
     let interceptor: Arc<dyn traits::TrafficInterceptor> = Arc::new(traits::NoopInterceptor);
@@ -138,6 +140,10 @@ async fn run_server() -> Result<(), String> {
         login_semaphore,
         inflight_streams: Arc::new(AtomicUsize::new(0)),
         inflight_notify: Arc::new(Notify::new()),
+        stream_slots: Arc::new(Semaphore::new(cfg.max_inflight_streams)),
+        draining: Arc::new(AtomicBool::new(false)),
+        nonstream_timeout: (cfg.upstream_nonstream_timeout_secs > 0)
+            .then(|| Duration::from_secs(cfg.upstream_nonstream_timeout_secs)),
     });
 
     // Background discovery + Open WebUI sync poller (wakes immediately on settings change)
@@ -236,9 +242,12 @@ async fn run_server() -> Result<(), String> {
 
     let handle = axum_server::Handle::new();
     let shutdown_handle = handle.clone();
+    let draining = state.draining.clone();
     tokio::spawn(async move {
         shutdown_signal().await;
-        tracing::info!("shutdown signal received — draining in-flight requests (15s cap) before flush");
+        // New inference calls answer 503 from here on, so the stream count can only fall.
+        draining.store(true, Ordering::Release);
+        tracing::info!("shutdown signal received — refusing new inference calls, then draining in-flight requests (15s HTTP cap) before flush");
         shutdown_handle.graceful_shutdown(Some(Duration::from_secs(15)));
     });
 
@@ -261,13 +270,13 @@ async fn run_server() -> Result<(), String> {
             .map_err(|e| format!("HTTP server error: {e}"))
     };
 
-    // Wait up to 5s for detached streaming tasks to finish recording telemetry before final flush
-    let _ = tokio::time::timeout(Duration::from_secs(5), async {
-        while state.inflight_streams.load(Ordering::Acquire) > 0 {
-            state.inflight_notify.notified().await;
-        }
-    })
-    .await;
+    // Wait up to 5s for detached streaming tasks to finish recording telemetry before final flush.
+    if !wait_for_streams(&state, Duration::from_secs(5)).await {
+        tracing::warn!(
+            active_streams = state.inflight_streams.load(Ordering::Acquire),
+            "stream drain timed out; telemetry for active streams is lost"
+        );
+    }
 
     // Drain completed — NOW flush debounced key timestamps + scratch telemetry to disk
     let ds = state.db.get_dynamic_settings();
@@ -290,6 +299,24 @@ async fn run_server() -> Result<(), String> {
     }
 
     serve_res
+}
+
+/// Waits for the detached stream pumps to record their telemetry. The waiter registers before it
+/// reads the counter, so a decrement in between cannot be lost. Returns `false` when the budget ran
+/// out while streams were still active.
+async fn wait_for_streams(state: &proxy::AppState, budget: Duration) -> bool {
+    let drain = async {
+        loop {
+            let notified = state.inflight_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if state.inflight_streams.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            notified.await;
+        }
+    };
+    tokio::time::timeout(budget, drain).await.is_ok()
 }
 
 /// Builds the full application router. `run_server` and the in-process router tests share this
@@ -560,5 +587,58 @@ mod router_tests {
         assert_eq!(status, StatusCode::OK, "{text}");
         assert!(text.contains("narrator"), "{text}");
         assert!(!text.contains("choir"), "{text}");
+    }
+
+    /// The shutdown drain returns as soon as the last stream ends, and reports a timeout while a
+    /// stream is still open.
+    #[tokio::test(start_paused = true)]
+    async fn drain_reports_active_streams() {
+        let env = TestEnv::new().await;
+        let budget = std::time::Duration::from_millis(50);
+        let open = || env.state.inflight_streams.load(std::sync::atomic::Ordering::Acquire);
+
+        assert!(crate::wait_for_streams(&env.state, budget).await);
+
+        let guard = crate::proxy::StreamGuard::new(&env.state);
+        assert_eq!(open(), 1);
+        assert!(
+            !crate::wait_for_streams(&env.state, budget).await,
+            "drain finished while a stream was still open"
+        );
+
+        drop(guard);
+        assert_eq!(open(), 0);
+        assert!(crate::wait_for_streams(&env.state, budget).await);
+    }
+
+    /// A client that hangs up stops the upstream read and records 499, not a clean result row.
+    #[tokio::test]
+    async fn client_disconnect_cancels_the_pump_and_records_499() {
+        let env = TestEnv::new().await;
+        env.mock.set_body(MockBody::Hang);
+        let body = json!({
+            "model": "alpha",
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let res = send(
+            env.state.clone(),
+            post_json("/v1/chat/completions", Some(&env.client_key), body),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        drop(res);
+
+        let seen = wait_until(
+            || {
+                env.recorded_requests(10).iter().any(|r| {
+                    r.status == 499 && r.error.as_deref() == Some("client_disconnected")
+                })
+            },
+            3_000,
+        )
+        .await;
+        assert!(seen, "no 499 client_disconnected row recorded");
+        assert!(env.mock.was_cancelled(), "the upstream read kept running");
     }
 }

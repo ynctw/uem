@@ -4,10 +4,20 @@ use std::time::Duration;
 
 /// Builds the shared outbound HTTP client, optionally loading a custom lab root CA
 /// PEM bundle so UEM trusts self-signed lab certificates on upstream endpoints.
-pub fn build_http_client(custom_ca_bundle: Option<&Path>) -> Result<Client, String> {
+/// `read_timeout` bounds a single socket read, so a wedged backend cannot pin a task forever.
+/// Pass `None` when upstream responses may idle longer than any fixed value.
+pub fn build_http_client(
+    custom_ca_bundle: Option<&Path>,
+    read_timeout: Option<Duration>,
+) -> Result<Client, String> {
     let mut builder = Client::builder()
         .pool_max_idle_per_host(16)
+        .pool_idle_timeout(Duration::from_secs(90))
         .connect_timeout(Duration::from_secs(10));
+
+    if let Some(timeout) = read_timeout {
+        builder = builder.read_timeout(timeout);
+    }
 
     if let Some(ca_path) = custom_ca_bundle {
         let pem_bytes = std::fs::read(ca_path)

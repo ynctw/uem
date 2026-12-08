@@ -19,6 +19,13 @@ services:
       # Byte budget for captured bodies inside /scratch. Keep the tmpfs below at least 2x this
       # value so SQLite WAL files and the page cache still fit.
       UEM_SCRATCH_MAX_BODY_MB: "256"
+      # Total timeout for one non-streaming upstream call (seconds). 0 disables it.
+      UEM_UPSTREAM_NONSTREAM_TIMEOUT_SECS: "600"
+      # Socket read timeout for the shared upstream client (seconds). 0 disables it. Keep 0 when an
+      # upstream may idle longer than this between chunks.
+      UEM_UPSTREAM_READ_TIMEOUT_SECS: "0"
+      # Maximum concurrent streaming responses. A request above this gets HTTP 429.
+      UEM_MAX_INFLIGHT_STREAMS: "256"
       UEM_POLL_INTERVAL_SECONDS: "30"
       UEM_ADMIN_USER: "admin"
       # UEM_ADMIN_PASSWORD: "change-me-strong-password"

@@ -178,3 +178,19 @@ flags the operator typed on top. A rerun therefore never resets a flag the opera
   key id in the error. Pass `--force` to mint a second key anyway.
 - `api_key` is never read back from the server. A rerun without `--api-key` keeps the stored key.
   `--clear-api-key` removes it.
+
+## Cancellation, timeouts, and shutdown
+
+- A client that goes away mid-stream stops the upstream read at once. UEM records that request with
+  `status=499` and `error="client_disconnected"`. An aborted transfer is never logged as a success.
+- The shared upstream client sets a 10 s connect timeout and a 90 s idle-pool timeout.
+  `UEM_UPSTREAM_READ_TIMEOUT_SECS` (default `0` = off) adds a socket read timeout.
+- A non-streaming upstream call carries a total timeout of
+  `UEM_UPSTREAM_NONSTREAM_TIMEOUT_SECS` (default `600`). A streaming call carries no total timeout, so
+  a long answer is never cut off in the middle.
+- UEM runs at most `UEM_MAX_INFLIGHT_STREAMS` streaming responses at once (default `256`). A request
+  above that limit gets `429` with `Retry-After: 1`, and UEM records that row too.
+- On `SIGTERM` or `SIGINT`, UEM answers `503` on every `/v1` call, waits up to 15 s for in-flight HTTP
+  requests, then waits up to 5 s for stream pumps to write their telemetry. If the pump wait runs out,
+  UEM logs `stream drain timed out` with the number of active streams. Keep `stop_grace_period` above
+  the sum of both waits. The compose default `30s` is enough.

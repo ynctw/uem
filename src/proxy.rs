@@ -20,9 +20,9 @@ use futures_util::StreamExt;
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::{Notify, Semaphore};
 use uuid::Uuid;
 
@@ -41,15 +41,21 @@ pub struct AppState {
     pub login_semaphore: Arc<Semaphore>,
     pub inflight_streams: Arc<AtomicUsize>,
     pub inflight_notify: Arc<Notify>,
+    /// One permit per streaming pump. Bounds how many tasks a wedged backend can pin at once.
+    pub stream_slots: Arc<Semaphore>,
+    /// Set when SIGTERM or SIGINT arrives. Inference calls answer 503 while the process drains.
+    pub draining: Arc<AtomicBool>,
+    /// Total timeout for non-streaming upstream calls. `None` means no total timeout.
+    pub nonstream_timeout: Option<Duration>,
 }
 
-struct StreamGuard {
+pub(crate) struct StreamGuard {
     counter: Arc<AtomicUsize>,
     notify: Arc<Notify>,
 }
 
 impl StreamGuard {
-    fn new(state: &AppState) -> Self {
+    pub(crate) fn new(state: &AppState) -> Self {
         state.inflight_streams.fetch_add(1, Ordering::AcqRel);
         Self {
             counter: state.inflight_streams.clone(),
@@ -326,6 +332,14 @@ fn virtual_admin_client(key_name: &str) -> ClientProfile {
 }
 
 fn resolve_client(state: &AppState, headers: &HeaderMap) -> Result<ClientProfile, Response> {
+    // While the process drains, no new inference call starts. A stream begun now would lose its
+    // telemetry row at exit.
+    if state.draining.load(Ordering::Acquire) {
+        return Err(json_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "uem is shutting down",
+        ));
+    }
     let snap = state.db.snapshot();
 
     if let Some(token) = extract_bearer(headers) {
@@ -458,6 +472,39 @@ fn record_client_error(
         start.elapsed().as_millis() as u64,
         msg.to_string(),
     );
+}
+
+/// Takes one streaming permit. Returns `None` when the stream budget is full.
+fn take_stream_slot(state: &AppState) -> Option<tokio::sync::OwnedPermit<Arc<Semaphore>>> {
+    state.stream_slots.clone().try_acquire_owned().ok()
+}
+
+/// The answer when the streaming budget is full: 429 with `Retry-After: 1`, plus one telemetry row.
+fn stream_budget_full(
+    state: &AppState,
+    client: &ClientProfile,
+    ts: &str,
+    req_id: &str,
+    endpoint: &str,
+    requested_model: &str,
+    start: Instant,
+) -> Response {
+    let msg = "too many concurrent streaming responses".to_string();
+    record_client_error(
+        state,
+        client,
+        ts,
+        req_id,
+        endpoint,
+        requested_model,
+        StatusCode::TOO_MANY_REQUESTS,
+        &msg,
+        start,
+    );
+    let mut resp = json_err(StatusCode::TOO_MANY_REQUESTS, &msg);
+    resp.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    resp
 }
 
 fn truncate_str(s: &str, max_bytes: usize) -> String {
@@ -1007,6 +1054,11 @@ pub async fn proxy_json_endpoint(
         endpoint_path
     );
     let mut ub = state.http.post(&upstream_url).json(&payload);
+    // A non-streaming call carries a total timeout, so a wedged backend cannot pin the handler
+    // forever. A stream must not be cut off mid-response, so it keeps no total timeout.
+    if let Some(timeout) = state.nonstream_timeout.filter(|_| !is_stream) {
+        ub = ub.timeout(timeout);
+    }
     if let Some(ref k) = decision.backend_api_key {
         if !k.is_empty() {
             ub = ub.bearer_auth(k);
@@ -1051,6 +1103,18 @@ pub async fn proxy_json_endpoint(
     let is_sse = content_type.to_ascii_lowercase().contains("text/event-stream");
 
     if is_stream || is_sse || is_binary {
+        // One permit per pump bounds how many tasks a wedged backend can pin at once.
+        let Some(slot) = take_stream_slot(&state) else {
+            return stream_budget_full(
+                &state,
+                &client,
+                &ts,
+                &req_id,
+                endpoint_path,
+                &requested_model,
+                start,
+            );
+        };
         let mut upstream_stream = upstream_resp.bytes_stream();
         let state_bg = state.clone();
         let stream_guard = StreamGuard::new(&state);
@@ -1061,13 +1125,27 @@ pub async fn proxy_json_endpoint(
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
         tokio::spawn(async move {
             let _guard = stream_guard;
+            let _slot = slot;
             let mut ttft_ms: Option<u64> = None;
             let mut captured_resp = Vec::<u8>::new();
             let mut total_bytes: usize = 0;
             let mut sse_parser = SseUsageParser::default();
             let mut stream_err: Option<String> = None;
 
-            while let Some(chunk_res) = upstream_stream.next().await {
+            let mut client_gone = false;
+            loop {
+                // A client that went away must stop the upstream read at once, not at the next chunk.
+                let chunk_res = tokio::select! {
+                    biased;
+                    _ = tx.closed() => {
+                        client_gone = true;
+                        break;
+                    }
+                    next = upstream_stream.next() => next,
+                };
+                let Some(chunk_res) = chunk_res else {
+                    break;
+                };
                 match chunk_res {
                     Ok(chunk) => {
                         if ttft_ms.is_none() && !chunk.is_empty() {
@@ -1084,8 +1162,18 @@ pub async fn proxy_json_endpoint(
                                 captured_resp.extend_from_slice(&chunk[..take]);
                             }
                         }
-                        if tx.send(Ok(chunk)).await.is_err() {
-                            break;
+                        tokio::select! {
+                            biased;
+                            _ = tx.closed() => {
+                                client_gone = true;
+                                break;
+                            }
+                            sent = tx.send(Ok(chunk)) => {
+                                if sent.is_err() {
+                                    client_gone = true;
+                                    break;
+                                }
+                            }
                         }
                     }
                     Err(e) => {
@@ -1110,7 +1198,10 @@ pub async fn proxy_json_endpoint(
                 String::new()
             };
 
-            let logged_status = if stream_err.is_some() && total_bytes == 0 {
+            // An aborted transfer is a client cancellation, not a clean upstream result.
+            let logged_status = if client_gone {
+                499
+            } else if stream_err.is_some() && total_bytes == 0 {
                 502
             } else {
                 status_u16
@@ -1149,13 +1240,17 @@ pub async fn proxy_json_endpoint(
                 None
             };
 
-            let final_error = stream_err.or_else(|| {
-                if status_u16 >= 400 {
-                    Some(format!("HTTP {status_u16}"))
-                } else {
-                    None
-                }
-            });
+            let final_error = if client_gone {
+                Some("client_disconnected".to_string())
+            } else {
+                stream_err.or_else(|| {
+                    if status_u16 >= 400 {
+                        Some(format!("HTTP {status_u16}"))
+                    } else {
+                        None
+                    }
+                })
+            };
 
             state_bg.telemetry.record_request(
                 &RequestLogEntry {
@@ -1582,6 +1677,10 @@ pub async fn proxy_multipart_endpoint(
         endpoint_path
     );
     let mut ub = state.http.post(&upstream_url).multipart(form);
+    // A multipart upload is never a stream, so it always carries the total timeout.
+    if let Some(timeout) = state.nonstream_timeout {
+        ub = ub.timeout(timeout);
+    }
     if let Some(ref k) = decision.backend_api_key {
         if !k.is_empty() {
             ub = ub.bearer_auth(k);
@@ -1639,15 +1738,42 @@ pub async fn proxy_multipart_endpoint(
         String::new()
     };
 
+    // One permit per pump bounds how many tasks a wedged backend can pin at once.
+    let Some(slot) = take_stream_slot(&state) else {
+        return stream_budget_full(
+            &state,
+            &client,
+            &ts,
+            &req_id,
+            endpoint_path,
+            &requested_model,
+            start,
+        );
+    };
+
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
     tokio::spawn(async move {
         let _guard = stream_guard;
+        let _slot = slot;
         let mut ttft_ms: Option<u64> = None;
         let mut captured_resp = Vec::<u8>::new();
         let mut total_bytes: usize = 0;
         let mut stream_err: Option<String> = None;
 
-        while let Some(chunk_res) = upstream_stream.next().await {
+        let mut client_gone = false;
+        loop {
+            // A client that went away must stop the upstream read at once, not at the next chunk.
+            let chunk_res = tokio::select! {
+                biased;
+                _ = tx.closed() => {
+                    client_gone = true;
+                    break;
+                }
+                next = upstream_stream.next() => next,
+            };
+            let Some(chunk_res) = chunk_res else {
+                break;
+            };
             match chunk_res {
                 Ok(chunk) => {
                     if ttft_ms.is_none() && !chunk.is_empty() {
@@ -1661,8 +1787,18 @@ pub async fn proxy_multipart_endpoint(
                         let take = (MAX_CAPTURE_BYTES - captured_resp.len()).min(chunk.len());
                         captured_resp.extend_from_slice(&chunk[..take]);
                     }
-                    if tx.send(Ok(chunk)).await.is_err() {
-                        break;
+                    tokio::select! {
+                        biased;
+                        _ = tx.closed() => {
+                            client_gone = true;
+                            break;
+                        }
+                        sent = tx.send(Ok(chunk)) => {
+                            if sent.is_err() {
+                                client_gone = true;
+                                break;
+                            }
+                        }
                     }
                 }
                 Err(e) => {
@@ -1686,7 +1822,10 @@ pub async fn proxy_multipart_endpoint(
             String::new()
         };
 
-        let logged_status = if stream_err.is_some() && total_bytes == 0 {
+        // An aborted transfer is a client cancellation, not a clean upstream result.
+        let logged_status = if client_gone {
+            499
+        } else if stream_err.is_some() && total_bytes == 0 {
             502
         } else {
             status_u16
@@ -1725,13 +1864,17 @@ pub async fn proxy_multipart_endpoint(
             None
         };
 
-        let final_error = stream_err.or_else(|| {
-            if status_u16 >= 400 {
-                Some(format!("HTTP {status_u16}"))
-            } else {
-                None
-            }
-        });
+        let final_error = if client_gone {
+            Some("client_disconnected".to_string())
+        } else {
+            stream_err.or_else(|| {
+                if status_u16 >= 400 {
+                    Some(format!("HTTP {status_u16}"))
+                } else {
+                    None
+                }
+            })
+        };
 
         state_bg.telemetry.record_request(
             &RequestLogEntry {
@@ -1939,17 +2082,54 @@ pub async fn handle_videos_status(
             let b_name = b.name.clone();
             let b_id = b.id.clone();
 
+            // One permit per pump bounds how many tasks a wedged backend can pin at once.
+            let Some(slot) = take_stream_slot(&state) else {
+                return stream_budget_full(
+                    &state,
+                    &client,
+                    &ts,
+                    &req_id,
+                    endpoint,
+                    job_id.as_str(),
+                    start,
+                );
+            };
+
             let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
             tokio::spawn(async move {
                 let _guard = stream_guard;
+                let _slot = slot;
                 let mut stream_err: Option<String> = None;
                 let mut total_bytes = 0usize;
-                while let Some(chunk_res) = upstream_stream.next().await {
+                let mut client_gone = false;
+                loop {
+                    // A client that went away must stop the upstream read at once, not at the next chunk.
+                    let chunk_res = tokio::select! {
+                        biased;
+                        _ = tx.closed() => {
+                            client_gone = true;
+                            break;
+                        }
+                        next = upstream_stream.next() => next,
+                    };
+                    let Some(chunk_res) = chunk_res else {
+                        break;
+                    };
                     match chunk_res {
                         Ok(chunk) => {
                             total_bytes += chunk.len();
-                            if tx.send(Ok(chunk)).await.is_err() {
-                                break;
+                            tokio::select! {
+                                biased;
+                                _ = tx.closed() => {
+                                    client_gone = true;
+                                    break;
+                                }
+                                sent = tx.send(Ok(chunk)) => {
+                                    if sent.is_err() {
+                                        client_gone = true;
+                                        break;
+                                    }
+                                }
                             }
                         }
                         Err(e) => {
@@ -1961,7 +2141,10 @@ pub async fn handle_videos_status(
                         }
                     }
                 }
-                let logged_status = if stream_err.is_some() && total_bytes == 0 {
+                // An aborted transfer is a client cancellation, not a clean upstream result.
+                let logged_status = if client_gone {
+                    499
+                } else if stream_err.is_some() && total_bytes == 0 {
                     502
                 } else {
                     status_u16
@@ -1985,13 +2168,17 @@ pub async fn handle_videos_status(
                         total_ms: start.elapsed().as_millis() as u64,
                         prompt_tokens: None,
                         completion_tokens: None,
-                        error: stream_err.or_else(|| {
-                            if status_u16 >= 400 {
-                                Some(format!("HTTP {status_u16}"))
-                            } else {
-                                None
-                            }
-                        }),
+                        error: if client_gone {
+                            Some("client_disconnected".to_string())
+                        } else {
+                            stream_err.or_else(|| {
+                                if status_u16 >= 400 {
+                                    Some(format!("HTTP {status_u16}"))
+                                } else {
+                                    None
+                                }
+                            })
+                        },
                         has_body: false,
                     },
                     None,

@@ -397,7 +397,7 @@ pub async fn run_ctl(
     ca_bundle: Option<&Path>,
     cmd: CtlCommand,
 ) -> Result<(), String> {
-    let client = build_http_client(ca_bundle)?;
+    let client = build_http_client(ca_bundle, None)?;
     let base = base_url.trim_end_matches('/');
 
     // Live SSE inspector stream handled separately
