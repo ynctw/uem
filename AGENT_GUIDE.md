@@ -27,6 +27,14 @@ In `client.default_params`, `alias.default_params`, and `exposure.param_override
 - `"temperature": 0.6` — **default-if-absent**: applied only if the client did not specify `temperature`.
 - `"!reasoning_effort": "high"` — **force-override**: always overwrites the client's value (works on both JSON inference endpoints and multipart endpoints like `/v1/audio/transcriptions` and `/v1/images/edits`).
 
+## Interceptor seam order
+
+- `TrafficInterceptor::pre_forward` runs after routing and after the model, voice, and parameter
+  merge. UEM passes the final payload on JSON endpoints.
+- The payload an interceptor returns is what UEM forwards. UEM applies no merge after it.
+- On multipart endpoints UEM has no whole-body value. Scalar keys an interceptor returns there
+  apply as forced fields and beat every other source. `model` stays fixed to the routed value.
+
 ## Complete Admin REST API Endpoints
 
 | Method & Path | Purpose & Minimal JSON Body |

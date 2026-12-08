@@ -480,6 +480,30 @@ impl TestEnv {
         }
     }
 
+    /// Returns a new AppState that shares every resource but uses the given interceptor.
+    pub fn state_with_interceptor(
+        &self,
+        interceptor: Arc<dyn TrafficInterceptor>,
+    ) -> Arc<AppState> {
+        let old = self.state.clone();
+        Arc::new(AppState {
+            config: old.config.clone(),
+            db: old.db.clone(),
+            telemetry: old.telemetry.clone(),
+            http: old.http.clone(),
+            router: old.router.clone(),
+            interceptor,
+            settings_notify: old.settings_notify.clone(),
+            login_semaphore: old.login_semaphore.clone(),
+            login_limit: old.login_limit.clone(),
+            inflight_streams: old.inflight_streams.clone(),
+            inflight_notify: old.inflight_notify.clone(),
+            stream_slots: old.stream_slots.clone(),
+            draining: old.draining.clone(),
+            nonstream_timeout: old.nonstream_timeout,
+        })
+    }
+
     /// Adds a client profile and returns it.
     pub fn add_client(&self, name: &str, allow_all: bool) -> ClientProfile {
         self.db

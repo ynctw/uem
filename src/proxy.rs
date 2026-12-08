@@ -1014,6 +1014,26 @@ pub async fn proxy_json_endpoint(
         }
     };
 
+    // Model, voice, and parameter merge runs before the interceptor seam: `pre_forward` must
+    // see the final payload, and a payload it returns is forwarded unchanged.
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("model".into(), json!(decision.upstream_model));
+        if let Some(ref uv) = decision.upstream_voice {
+            obj.insert("voice".into(), json!(uv));
+        }
+        if let Some(ov) = decision.param_overrides.as_object() {
+            for (k, v) in ov {
+                if let Some(force_key) = k.strip_prefix('!') {
+                    if force_key != "model" {
+                        obj.insert(force_key.to_string(), v.clone());
+                    }
+                } else if k != "model" && !obj.contains_key(k) {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+
     match state
         .interceptor
         .pre_forward(&rctx, &decision, Some(&payload))
@@ -1044,23 +1064,6 @@ pub async fn proxy_json_endpoint(
         }
     }
 
-    if let Some(obj) = payload.as_object_mut() {
-        obj.insert("model".into(), json!(decision.upstream_model));
-        if let Some(ref uv) = decision.upstream_voice {
-            obj.insert("voice".into(), json!(uv));
-        }
-        if let Some(ov) = decision.param_overrides.as_object() {
-            for (k, v) in ov {
-                if let Some(force_key) = k.strip_prefix('!') {
-                    if force_key != "model" {
-                        obj.insert(force_key.to_string(), v.clone());
-                    }
-                } else if k != "model" && !obj.contains_key(k) {
-                    obj.insert(k.clone(), v.clone());
-                }
-            }
-        }
-    }
     let is_stream = payload
         .get("stream")
         .and_then(|v| v.as_bool())
@@ -1562,7 +1565,7 @@ pub async fn proxy_multipart_endpoint(
         payload_preview: Some(json!({ "model": requested_model, "multipart_fields": fields.len() })),
     };
 
-    let mut decision = match state.router.resolve(&rctx).await {
+    let decision = match state.router.resolve(&rctx).await {
         Ok(d) => d,
         Err(e) => {
             let (st, msg) = match e {
@@ -1592,14 +1595,42 @@ pub async fn proxy_multipart_endpoint(
         }
     };
 
+    // Collect forced (`!key`) overrides upfront so client-supplied scalar fields can be replaced cleanly
+    let mut forced_overrides: HashMap<String, String> = HashMap::new();
+    let mut default_overrides: HashMap<String, String> = HashMap::new();
+    if let Some(ov) = decision.param_overrides.as_object() {
+        for (k, v) in ov {
+            let s = match v {
+                Value::String(st) => st.clone(),
+                other => other.to_string(),
+            };
+            if let Some(force_key) = k.strip_prefix('!') {
+                forced_overrides.insert(force_key.to_string(), s);
+            } else {
+                default_overrides.insert(k.clone(), s);
+            }
+        }
+    }
+
+    // The seam runs after routing and the parameter merge. Multipart scalars it returns win over
+    // every other source, like the JSON path forwards a returned payload unchanged.
     match state
         .interceptor
         .pre_forward(&rctx, &decision, rctx.payload_preview.as_ref())
         .await
     {
         InterceptAction::Allow(Some(modified)) => {
-            // Allow future interceptors to inject/force multipart scalar fields via Allow(Some(obj))
-            merge_json_obj(&mut decision.param_overrides, &modified);
+            if let Some(ov) = modified.as_object() {
+                for (k, v) in ov {
+                    let s = match v {
+                        Value::String(st) => st.clone(),
+                        other => other.to_string(),
+                    };
+                    let key = k.strip_prefix('!').unwrap_or(k.as_str());
+                    default_overrides.remove(key);
+                    forced_overrides.insert(key.to_string(), s);
+                }
+            }
         }
         InterceptAction::Allow(None) => {}
         InterceptAction::Block { status, reason } => {
@@ -1622,23 +1653,6 @@ pub async fn proxy_multipart_endpoint(
                 format!("blocked: {reason}"),
             );
             return json_err(st, &reason);
-        }
-    }
-
-    // Collect forced (`!key`) overrides upfront so client-supplied scalar fields can be replaced cleanly
-    let mut forced_overrides: HashMap<String, String> = HashMap::new();
-    let mut default_overrides: HashMap<String, String> = HashMap::new();
-    if let Some(ov) = decision.param_overrides.as_object() {
-        for (k, v) in ov {
-            let s = match v {
-                Value::String(st) => st.clone(),
-                other => other.to_string(),
-            };
-            if let Some(force_key) = k.strip_prefix('!') {
-                forced_overrides.insert(force_key.to_string(), s);
-            } else {
-                default_overrides.insert(k.clone(), s);
-            }
         }
     }
 
