@@ -676,7 +676,7 @@ pub async fn handle_list_models(
         let owner = disc
             .map(|d| d.backend_id.as_str())
             .or_else(|| alias.map(|a| a.backend_id.as_str()))
-            .or_else(|| ex.backend_id.as_deref())
+            .or(ex.backend_id.as_deref())
             .and_then(|bid| enabled_backends.get(bid).copied())
             .unwrap_or("uem");
 
