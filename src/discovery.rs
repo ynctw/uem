@@ -426,11 +426,12 @@ mod tests {
     }
 
     /// The poll entry points share one process-wide gate. Tests that call them take this lock
-    /// first, so one test's gate never makes another test skip its poll.
-    static TEST_POLL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// first, so one test's gate never makes another test skip its poll. It is an async mutex:
+    /// the guard lives across the poll awaits.
+    static TEST_POLL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-    fn poll_test_guard() -> std::sync::MutexGuard<'static, ()> {
-        TEST_POLL_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    async fn poll_test_guard() -> tokio::sync::MutexGuard<'static, ()> {
+        TEST_POLL_LOCK.lock().await
     }
 
     /// A second trigger while a pass runs skips the upstream instead of stacking a second fan-out.
@@ -438,7 +439,7 @@ mod tests {
     async fn poll_gate_coalesces_overlapping_polls() {
         let env = crate::testutil::TestEnv::new().await;
         env.mock.set_delay_ms(300);
-        let _guard = poll_test_guard();
+        let _guard = poll_test_guard().await;
 
         let first = poll_all_backends(&env.state.http, &env.state.db, &env.state.telemetry);
         let second = poll_all_backends(&env.state.http, &env.state.db, &env.state.telemetry);
@@ -462,7 +463,7 @@ mod tests {
             })
             .to_string(),
         ));
-        let _guard = poll_test_guard();
+        let _guard = poll_test_guard().await;
 
         let first =
             poll_all_backends(&env.state.http, &env.state.db, &env.state.telemetry).await;

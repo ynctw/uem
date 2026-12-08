@@ -46,10 +46,10 @@ async fn record_sync_status(db: &ConfigDb, msg: &str) {
     let _ = tokio::task::spawn_blocking(move || db_c.update_owu_sync_status(&msg)).await;
 }
 
-/// Non-destructively syncs discovered context limits (`params.compact_token_threshold`)
-/// and optional capabilities into Open WebUI via `GET /api/v1/models/export` (fallback `/api/v1/models`)
-/// + `POST /api/v1/models/import`, then retires models an earlier sync imported and this sync
-/// no longer covers.
+/// Non-destructively syncs discovered context limits (`params.compact_token_threshold`) and
+/// optional capabilities into Open WebUI via `GET /api/v1/models/export` (fallback
+/// `/api/v1/models`) and `POST /api/v1/models/import`. Then retires the models an earlier sync
+/// imported and this sync no longer covers.
 pub async fn sync_open_webui(
     client: &Client,
     db: &ConfigDb,
