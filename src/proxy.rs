@@ -344,7 +344,8 @@ fn record_error_telemetry(
     client_name: String,
     endpoint: &str,
     requested_model: String,
-    backend_name: String,
+    backend_id: &str,
+    backend_name: &str,
     upstream_model: String,
     voice_in: Option<String>,
     voice_out: Option<String>,
@@ -361,7 +362,8 @@ fn record_error_telemetry(
             client_name,
             endpoint: endpoint.to_string(),
             requested_model,
-            backend_id: backend_name,
+            backend_id: backend_id.to_string(),
+            backend_name: backend_name.to_string(),
             upstream_model,
             voice_in,
             voice_out,
@@ -375,6 +377,43 @@ fn record_error_telemetry(
             has_body: false,
         },
         None,
+    );
+}
+
+/// Records telemetry for a call UEM rejected before routing. `requested_model` may be empty, in
+/// which case the row records `<missing_model>` so probe traffic stays countable.
+#[allow(clippy::too_many_arguments)]
+fn record_client_error(
+    state: &AppState,
+    client: &ClientProfile,
+    ts: &str,
+    req_id: &str,
+    endpoint: &str,
+    requested_model: &str,
+    status: StatusCode,
+    msg: &str,
+    start: Instant,
+) {
+    record_error_telemetry(
+        &state.telemetry,
+        ts.to_string(),
+        req_id.to_string(),
+        client.name.clone(),
+        endpoint,
+        if requested_model.is_empty() {
+            "<missing_model>".to_string()
+        } else {
+            requested_model.to_string()
+        },
+        crate::telemetry::UNROUTED,
+        crate::telemetry::UNROUTED,
+        String::new(),
+        None,
+        None,
+        false,
+        status,
+        start.elapsed().as_millis() as u64,
+        msg.to_string(),
     );
 }
 
@@ -761,13 +800,6 @@ pub async fn proxy_json_endpoint(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    if requested_model.is_empty() {
-        return json_err(
-            StatusCode::BAD_REQUEST,
-            "missing 'model' field in request body",
-        );
-    }
-
     let requested_voice = payload
         .get("voice")
         .and_then(|v| v.as_str())
@@ -776,6 +808,27 @@ pub async fn proxy_json_endpoint(
         .get("stream")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    if requested_model.is_empty() {
+        let msg = "missing 'model' field in request body".to_string();
+        record_error_telemetry(
+            &state.telemetry,
+            ts,
+            req_id,
+            client.name,
+            endpoint_path,
+            "<missing_model>".to_string(),
+            crate::telemetry::UNROUTED,
+            crate::telemetry::UNROUTED,
+            String::new(),
+            requested_voice,
+            None,
+            is_stream,
+            StatusCode::BAD_REQUEST,
+            start.elapsed().as_millis() as u64,
+            msg.clone(),
+        );
+        return json_err(StatusCode::BAD_REQUEST, &msg);
+    }
 
     let capture_enabled =
         client.capture_bodies || state.db.snapshot().settings.global_capture_bodies;
@@ -825,7 +878,8 @@ pub async fn proxy_json_endpoint(
                 client.name,
                 endpoint_path,
                 requested_model,
-                "unrouted".into(),
+                crate::telemetry::UNROUTED,
+                crate::telemetry::UNROUTED,
                 String::new(),
                 requested_voice,
                 None,
@@ -854,7 +908,8 @@ pub async fn proxy_json_endpoint(
                 client.name,
                 endpoint_path,
                 requested_model,
-                decision.backend_name,
+                &decision.backend_id,
+                &decision.backend_name,
                 decision.upstream_model,
                 requested_voice,
                 decision.upstream_voice,
@@ -921,7 +976,8 @@ pub async fn proxy_json_endpoint(
                 client.name,
                 endpoint_path,
                 requested_model,
-                decision.backend_name,
+                &decision.backend_id,
+                &decision.backend_name,
                 decision.upstream_model,
                 requested_voice,
                 decision.upstream_voice,
@@ -1061,7 +1117,8 @@ pub async fn proxy_json_endpoint(
                     client_name: client.name,
                     endpoint: endpoint_owned,
                     requested_model,
-                    backend_id: decision.backend_name,
+                    backend_id: decision.backend_id,
+                    backend_name: decision.backend_name,
                     upstream_model: decision.upstream_model,
                     voice_in: requested_voice,
                     voice_out: decision.upstream_voice,
@@ -1097,7 +1154,8 @@ pub async fn proxy_json_endpoint(
                 client.name,
                 endpoint_path,
                 requested_model,
-                decision.backend_name,
+                &decision.backend_id,
+                &decision.backend_name,
                 decision.upstream_model,
                 requested_voice,
                 decision.upstream_voice,
@@ -1185,7 +1243,9 @@ pub async fn proxy_json_endpoint(
             rewritten_request: rewritten_req_str,
             raw_response: resp_capped,
             status: status_u16,
-            ttft_ms: Some(total_ms),
+            // Non-streaming responses have no first-token time; recording total_ms here would put
+            // full generation latency into the uem_ttft_* averages.
+            ttft_ms: None,
             total_ms,
         })
     } else {
@@ -1200,13 +1260,14 @@ pub async fn proxy_json_endpoint(
             client_name: client.name,
             endpoint: endpoint_path.to_string(),
             requested_model,
-            backend_id: decision.backend_name,
+            backend_id: decision.backend_id,
+            backend_name: decision.backend_name,
             upstream_model: decision.upstream_model,
             voice_in: requested_voice,
             voice_out: decision.upstream_voice,
             stream: false,
             status: status_u16,
-            ttft_ms: Some(total_ms),
+            ttft_ms: None,
             total_ms,
             prompt_tokens,
             completion_tokens,
@@ -1255,10 +1316,19 @@ pub async fn proxy_multipart_endpoint(
                 let data = match field.bytes().await {
                     Ok(b) => b.to_vec(),
                     Err(e) => {
-                        return json_err(
+                        let msg = format!("multipart read error: {e}");
+                        record_client_error(
+                            &state,
+                            &client,
+                            &ts,
+                            &req_id,
+                            endpoint_path,
+                            &requested_model,
                             StatusCode::BAD_REQUEST,
-                            &format!("multipart read error: {e}"),
+                            &msg,
+                            start,
                         );
+                        return json_err(StatusCode::BAD_REQUEST, &msg);
                     }
                 };
                 if name == "model" {
@@ -1273,16 +1343,37 @@ pub async fn proxy_multipart_endpoint(
                 } else {
                     StatusCode::BAD_REQUEST
                 };
-                return json_err(status, &format!("multipart parse error: {e}"));
+                let msg = format!("multipart parse error: {e}");
+                record_client_error(
+                    &state,
+                    &client,
+                    &ts,
+                    &req_id,
+                    endpoint_path,
+                    &requested_model,
+                    status,
+                    &msg,
+                    start,
+                );
+                return json_err(status, &msg);
             }
         }
     }
 
     if requested_model.is_empty() {
-        return json_err(
+        let msg = "missing 'model' field in multipart form".to_string();
+        record_client_error(
+            &state,
+            &client,
+            &ts,
+            &req_id,
+            endpoint_path,
+            &requested_model,
             StatusCode::BAD_REQUEST,
-            "missing 'model' field in multipart form",
+            &msg,
+            start,
         );
+        return json_err(StatusCode::BAD_REQUEST, &msg);
     }
 
     let needs_preview = state.router.needs_payload_preview() || state.interceptor.needs_body();
@@ -1317,7 +1408,8 @@ pub async fn proxy_multipart_endpoint(
                 client.name,
                 endpoint_path,
                 requested_model,
-                "unrouted".into(),
+                crate::telemetry::UNROUTED,
+                crate::telemetry::UNROUTED,
                 String::new(),
                 None,
                 None,
@@ -1349,7 +1441,8 @@ pub async fn proxy_multipart_endpoint(
                 client.name,
                 endpoint_path,
                 requested_model,
-                decision.backend_name,
+                &decision.backend_id,
+                &decision.backend_name,
                 decision.upstream_model,
                 None,
                 None,
@@ -1458,7 +1551,8 @@ pub async fn proxy_multipart_endpoint(
                 client.name,
                 endpoint_path,
                 requested_model,
-                decision.backend_name,
+                &decision.backend_id,
+                &decision.backend_name,
                 decision.upstream_model,
                 None,
                 None,
@@ -1599,7 +1693,8 @@ pub async fn proxy_multipart_endpoint(
                 client_name: client.name,
                 endpoint: endpoint_owned,
                 requested_model,
-                backend_id: decision.backend_name,
+                backend_id: decision.backend_id,
+                backend_name: decision.backend_name,
                 upstream_model: decision.upstream_model,
                 voice_in: None,
                 voice_out: None,
@@ -1703,7 +1798,19 @@ pub async fn handle_videos_status(
     let endpoint = "/v1/videos/generations/{id}";
 
     if !is_valid_job_id(&job_id) {
-        return json_err(StatusCode::BAD_REQUEST, "invalid video job id");
+        let msg = "invalid video job id".to_string();
+        record_client_error(
+            &state,
+            &client,
+            &ts,
+            &req_id,
+            endpoint,
+            &job_id,
+            StatusCode::BAD_REQUEST,
+            &msg,
+            start,
+        );
+        return json_err(StatusCode::BAD_REQUEST, &msg);
     }
 
     let db_c = state.db.clone();
@@ -1724,7 +1831,8 @@ pub async fn handle_videos_status(
                 client.name,
                 endpoint,
                 job_id,
-                "unrouted".into(),
+                crate::telemetry::UNROUTED,
+                crate::telemetry::UNROUTED,
                 String::new(),
                 None,
                 None,
@@ -1780,6 +1888,7 @@ pub async fn handle_videos_status(
             let tel = state.telemetry.clone();
             let stream_guard = StreamGuard::new(&state);
             let b_name = b.name.clone();
+            let b_id = b.id.clone();
 
             let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
             tokio::spawn(async move {
@@ -1816,7 +1925,8 @@ pub async fn handle_videos_status(
                         client_name: client.name,
                         endpoint: endpoint.to_string(),
                         requested_model: job_id,
-                        backend_id: b_name,
+                        backend_id: b_id,
+                        backend_name: b_name,
                         upstream_model: String::new(),
                         voice_in: None,
                         voice_out: None,
@@ -1854,7 +1964,8 @@ pub async fn handle_videos_status(
                 client.name,
                 endpoint,
                 job_id,
-                b.name,
+                &b.id,
+                &b.name,
                 String::new(),
                 None,
                 None,

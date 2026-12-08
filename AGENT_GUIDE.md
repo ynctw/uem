@@ -107,3 +107,21 @@ uem ctl body <REQUEST_ID>
 uem ctl inspect
 uem ctl change-password --username admin --new-password "new-strong-password"
 ```
+
+## Metrics and log semantics
+
+- `request_logs` rows and the archived `requests-<day>.jsonl` lines carry `backend_id` (the backend
+  UUID) and `backend_name`. Join on `backend_id`. `backend_name` is retained for human reading.
+- The Prometheus `backend` label is the backend **name**. Renaming a backend starts new series.
+- `uem_ttft_ms_sum` / `uem_ttft_ms_count` cover streaming responses only. A non-streaming response
+  records no TTFT, so image, video, and JSON generation latency stays out of those averages.
+- Model labels are bounded. UEM keeps at most 512 distinct `model` label values and a hard cap of
+  20 000 series. New model strings past the cap collapse into `model="<other>"`. Job ids never become
+  model labels: `GET /v1/videos/generations/{id}` reports `model="<video_status>"`, and a request that
+  never routed reports `model="<unrouted>"`.
+- Requests UEM rejects before routing (missing `model`, malformed multipart, invalid job id) are
+  recorded with `status=400` and `backend_id="unrouted"`.
+- A request whose client went away mid-stream is logged with `status=499` and
+  `error="client_disconnected"`.
+- Flush is at-least-once. A crash between the JSONL append and the scratch mark can repeat a line in
+  the next file. Consumers must dedupe on `request_id`.
