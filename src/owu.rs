@@ -1,6 +1,5 @@
 use crate::db::ConfigDb;
 use crate::telemetry::TelemetryStore;
-use chrono::Utc;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -16,20 +15,20 @@ pub struct OwuSyncResult {
 }
 
 /// Non-destructively syncs discovered context limits (`params.compact_token_threshold`)
-/// and optional capabilities into Open WebUI via `GET /api/v1/models` + `POST /api/v1/models/import`.
+/// and optional capabilities into Open WebUI via `GET /api/v1/models/export` (fallback `/api/v1/models`)
+/// + `POST /api/v1/models/import`.
 pub async fn sync_open_webui(
     client: &Client,
     db: &ConfigDb,
     telemetry: &TelemetryStore,
     actor: &str,
 ) -> Result<OwuSyncResult, String> {
-    let mut cfg = db.get_owu_config();
+    let cfg = db.get_owu_config();
     if cfg.base_url.trim().is_empty() || cfg.api_key.trim().is_empty() {
         return Err("Open WebUI base_url and api_key must be configured".to_string());
     }
     let base = cfg.base_url.trim_end_matches('/');
 
-    // 1. Collect target (model_id -> (threshold, input_modalities, output_modalities))
     let targets = collect_sync_targets(db, &cfg);
     if targets.is_empty() {
         return Ok(OwuSyncResult {
@@ -40,28 +39,16 @@ pub async fn sync_open_webui(
         });
     }
 
-    // 2. Fetch existing OWU model records so we merge non-destructively
-    let existing_url = format!("{base}/api/v1/models");
-    let existing_resp = client
-        .get(&existing_url)
-        .bearer_auth(&cfg.api_key)
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(|e| {
+    // Prefer /api/v1/models/export (returns top-level ModelForm with params/meta);
+    // fall back to /api/v1/models and normalize nested info.params/info.meta if needed.
+    let existing_json = match fetch_owu_models(client, base, &cfg.api_key).await {
+        Ok(v) => v,
+        Err(e) => {
             telemetry.inc_owu_sync(false);
-            format!("OWU GET /api/v1/models failed: {e}")
-        })?;
-
-    if !existing_resp.status().is_success() {
-        telemetry.inc_owu_sync(false);
-        return Err(format!("OWU GET /api/v1/models returned HTTP {}", existing_resp.status()));
-    }
-
-    let existing_json: Value = existing_resp.json().await.map_err(|e| {
-        telemetry.inc_owu_sync(false);
-        format!("OWU invalid JSON: {e}")
-    })?;
+            db.update_owu_sync_status(&e);
+            return Err(e);
+        }
+    };
 
     let mut existing_map: HashMap<String, Value> = HashMap::new();
     let arr = existing_json
@@ -70,12 +57,11 @@ pub async fn sync_open_webui(
     if let Some(list) = arr {
         for item in list {
             if let Some(id) = item.get("id").and_then(|x| x.as_str()) {
-                existing_map.insert(id.to_string(), item.clone());
+                existing_map.insert(id.to_string(), normalize_owu_model_form(item));
             }
         }
     }
 
-    // 3. Build merged import batch only for models that changed
     let mut to_import: Vec<Value> = Vec::new();
     let mut updated_models = Vec::new();
     let mut skipped_count = 0usize;
@@ -116,13 +102,12 @@ pub async fn sync_open_webui(
                 record["meta"]["capabilities"]["vision"] = json!(has_vision);
                 dirty = true;
             }
-            if has_img_gen
-                && record["meta"]["capabilities"]
-                    .get("image_generation")
-                    .and_then(|x| x.as_bool())
-                    != Some(true)
+            if record["meta"]["capabilities"]
+                .get("image_generation")
+                .and_then(|x| x.as_bool())
+                != Some(has_img_gen)
             {
-                record["meta"]["capabilities"]["image_generation"] = json!(true);
+                record["meta"]["capabilities"]["image_generation"] = json!(has_img_gen);
                 dirty = true;
             }
         }
@@ -146,7 +131,9 @@ pub async fn sync_open_webui(
             .await
             .map_err(|e| {
                 telemetry.inc_owu_sync(false);
-                format!("OWU POST /api/v1/models/import failed: {e}")
+                let msg = format!("OWU POST /api/v1/models/import failed: {e}");
+                db.update_owu_sync_status(&msg);
+                msg
             })?;
 
         if !resp.status().is_success() {
@@ -154,9 +141,7 @@ pub async fn sync_open_webui(
             let err_txt = resp.text().await.unwrap_or_default();
             telemetry.inc_owu_sync(false);
             let msg = format!("OWU import HTTP {status}: {err_txt}");
-            cfg.last_sync_at = Some(Utc::now().to_rfc3339());
-            cfg.last_sync_status = Some(msg.clone());
-            let _ = db.set_owu_config(&cfg);
+            db.update_owu_sync_status(&msg);
             telemetry.record_audit("sync", actor, &msg);
             return Err(msg);
         }
@@ -167,9 +152,7 @@ pub async fn sync_open_webui(
         updated_models.len(),
         skipped_count
     );
-    cfg.last_sync_at = Some(Utc::now().to_rfc3339());
-    cfg.last_sync_status = Some(summary.clone());
-    let _ = db.set_owu_config(&cfg);
+    db.update_owu_sync_status(&summary);
     telemetry.inc_owu_sync(true);
     if !updated_models.is_empty() {
         telemetry.record_audit(
@@ -187,15 +170,57 @@ pub async fn sync_open_webui(
     })
 }
 
+async fn fetch_owu_models(client: &Client, base: &str, api_key: &str) -> Result<Value, String> {
+    let export_url = format!("{base}/api/v1/models/export");
+    if let Ok(r) = client
+        .get(&export_url)
+        .bearer_auth(api_key)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+    {
+        if r.status().is_success() {
+            if let Ok(v) = r.json::<Value>().await {
+                return Ok(v);
+            }
+        }
+    }
+
+    let list_url = format!("{base}/api/v1/models");
+    let resp = client
+        .get(&list_url)
+        .bearer_auth(api_key)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|e| format!("OWU GET /api/v1/models failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("OWU GET /api/v1/models returned HTTP {}", resp.status()));
+    }
+    resp.json::<Value>()
+        .await
+        .map_err(|e| format!("OWU invalid JSON: {e}"))
+}
+
+/// Normalizes an OWU `/api/v1/models` item (which nests stored overrides under `info.params` / `info.meta`)
+/// or an `/api/v1/models/export` `ModelForm` into top-level `ModelForm` shape for `/api/v1/models/import`.
+fn normalize_owu_model_form(item: &Value) -> Value {
+    if let Some(info) = item.get("info").and_then(|v| v.as_object()) {
+        if info.contains_key("params") || info.contains_key("meta") {
+            return Value::Object(info.clone());
+        }
+    }
+    item.clone()
+}
+
 fn collect_sync_targets(
     db: &ConfigDb,
     cfg: &crate::db::OwuConfig,
 ) -> HashMap<String, (i64, Vec<String>, Vec<String>)> {
     let ratio = cfg.compact_ratio.clamp(0.1, 1.0);
-    let discovered = db.list_discovered_models();
-    let aliases = db.list_model_aliases();
+    let snap = db.snapshot();
     let mut ctx_by_key: HashMap<(String, String), i64> = HashMap::new();
-    for d in &discovered {
+    for d in &snap.discovered_models {
         if let Some(c) = d.context_length {
             ctx_by_key.insert((d.backend_id.clone(), d.upstream_id.clone()), c);
         }
@@ -203,17 +228,16 @@ fn collect_sync_targets(
 
     let mut out = HashMap::new();
 
-    // If OWU is bound to a specific client profile, prefer its exposures
+    // Strict client isolation: if OWU is bound to a specific client_id, never leak global models
     if let Some(ref cid) = cfg.client_id {
-        let exposures = db.list_client_exposures(Some(cid));
-        for ex in exposures.into_iter().filter(|e| e.enabled) {
+        for ex in snap.exposures.iter().filter(|e| e.enabled && e.client_id == *cid) {
             let base_ctx = ex.context_override.or_else(|| {
                 if let (Some(bid), Some(um)) = (&ex.backend_id, &ex.upstream_model) {
                     ctx_by_key.get(&(bid.clone(), um.clone())).copied()
                 } else {
-                    aliases
+                    snap.model_aliases
                         .iter()
-                        .find(|a| a.alias_name == ex.model_name)
+                        .find(|a| a.enabled && a.alias_name == ex.model_name)
                         .and_then(|a| {
                             a.context_override.or_else(|| {
                                 ctx_by_key
@@ -222,7 +246,7 @@ fn collect_sync_targets(
                             })
                         })
                         .or_else(|| {
-                            discovered
+                            snap.discovered_models
                                 .iter()
                                 .find(|d| d.upstream_id == ex.model_name)
                                 .and_then(|d| d.context_length)
@@ -232,30 +256,30 @@ fn collect_sync_targets(
             if let Some(c) = base_ctx {
                 let thresh = ((c as f64) * ratio).round() as i64;
                 out.insert(
-                    ex.model_name,
-                    (thresh, ex.input_modalities, ex.output_modalities),
+                    ex.model_name.clone(),
+                    (thresh, ex.input_modalities.clone(), ex.output_modalities.clone()),
                 );
             }
         }
-        if !out.is_empty() {
-            return out;
-        }
+        return out;
     }
 
-    // Otherwise sync all aliases + discovered models with context_length
-    for a in aliases.into_iter().filter(|a| a.enabled) {
+    for a in snap.model_aliases.iter().filter(|a| a.enabled) {
         let c = a
             .context_override
             .or_else(|| ctx_by_key.get(&(a.backend_id.clone(), a.upstream_model.clone())).copied());
         if let Some(ctx) = c {
             let thresh = ((ctx as f64) * ratio).round() as i64;
-            out.insert(a.alias_name, (thresh, a.input_modalities, a.output_modalities));
+            out.insert(
+                a.alias_name.clone(),
+                (thresh, a.input_modalities.clone(), a.output_modalities.clone()),
+            );
         }
     }
-    for d in discovered {
+    for d in &snap.discovered_models {
         if let Some(ctx) = d.context_length {
             let thresh = ((ctx as f64) * ratio).round() as i64;
-            out.entry(d.upstream_id).or_insert_with(|| {
+            out.entry(d.upstream_id.clone()).or_insert_with(|| {
                 (
                     thresh,
                     vec!["text".into(), "image".into()],

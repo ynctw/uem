@@ -73,7 +73,7 @@ pub fn verify_session(token: &str, secret: &str, now_unix: i64) -> Option<String
     }
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

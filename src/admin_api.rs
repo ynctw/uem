@@ -1,6 +1,6 @@
 use crate::auth::{
-    extract_bearer, extract_session_cookie, sign_session, verify_password, verify_session,
-    SESSION_COOKIE_NAME,
+    constant_time_eq, extract_bearer, extract_session_cookie, sign_session, verify_password,
+    verify_session, SESSION_COOKIE_NAME,
 };
 use crate::db::{
     ClientModelExposure, ClientProfile, DynamicSettings, ModelAlias, OwuConfig, VoiceAlias,
@@ -38,7 +38,6 @@ pub async fn serve_index() -> Response {
 }
 
 fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<String, Response> {
-    // 1. Admin Bearer key (CLI / agents)
     if let Some(tok) = extract_bearer(headers) {
         if let Some(rec) = state.db.authenticate_key(&tok) {
             if rec.role == "admin" {
@@ -47,7 +46,6 @@ fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<String, Respon
         }
         return Err(err(StatusCode::UNAUTHORIZED, "invalid admin bearer token"));
     }
-    // 2. Web GUI session cookie
     if let Some(cookie) = extract_session_cookie(headers) {
         let secret = state.db.get_session_secret();
         if let Some(user) = verify_session(&cookie, &secret, Utc::now().timestamp()) {
@@ -76,13 +74,24 @@ pub async fn handle_login(
     let Some(hash) = state.db.get_admin_password_hash(&req.username) else {
         return err(StatusCode::UNAUTHORIZED, "invalid credentials");
     };
-    if !verify_password(&req.password, &hash) {
+    let pw = req.password.clone();
+    let ok = tokio::task::spawn_blocking(move || verify_password(&pw, &hash))
+        .await
+        .unwrap_or(false);
+    if !ok {
         return err(StatusCode::UNAUTHORIZED, "invalid credentials");
     }
     let exp = Utc::now().timestamp() + 86400 * 7;
     let secret = state.db.get_session_secret();
     let tok = sign_session(&req.username, exp, &secret);
-    let cookie = format!("{SESSION_COOKIE_NAME}={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800");
+    let secure_attr = if state.config.tls_enabled() {
+        "; Secure"
+    } else {
+        ""
+    };
+    let cookie = format!(
+        "{SESSION_COOKIE_NAME}={tok}; Path=/; HttpOnly; SameSite=Strict{secure_attr}; Max-Age=604800"
+    );
     let mut resp = Json(json!({ "ok": true, "username": req.username })).into_response();
     if let Ok(hv) = HeaderValue::from_str(&cookie) {
         resp.headers_mut().insert(header::SET_COOKIE, hv);
@@ -90,8 +99,15 @@ pub async fn handle_login(
     resp
 }
 
-pub async fn handle_logout() -> Response {
-    let cookie = format!("{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0");
+pub async fn handle_logout(State(state): State<Arc<AppState>>) -> Response {
+    let secure_attr = if state.config.tls_enabled() {
+        "; Secure"
+    } else {
+        ""
+    };
+    let cookie = format!(
+        "{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict{secure_attr}; Max-Age=0"
+    );
     let mut resp = Json(json!({ "ok": true })).into_response();
     if let Ok(hv) = HeaderValue::from_str(&cookie) {
         resp.headers_mut().insert(header::SET_COOKIE, hv);
@@ -109,6 +125,7 @@ pub async fn handle_me(State(state): State<Arc<AppState>>, headers: HeaderMap) -
 #[derive(Deserialize)]
 pub struct PasswordChangeReq {
     pub username: String,
+    pub current_password: Option<String>,
     pub new_password: String,
 }
 
@@ -124,12 +141,39 @@ pub async fn handle_change_password(
     if req.new_password.len() < 8 {
         return err(StatusCode::BAD_REQUEST, "password must be at least 8 characters");
     }
-    match state.db.update_admin_password(&req.username, &req.new_password) {
+    // Session-authenticated browser users must confirm current_password
+    if actor.starts_with("user:") {
+        let Some(cur_pw) = req.current_password.clone() else {
+            return err(StatusCode::BAD_REQUEST, "current_password is required");
+        };
+        let Some(cur_hash) = state.db.get_admin_password_hash(&req.username) else {
+            return err(StatusCode::NOT_FOUND, "user not found");
+        };
+        let valid = tokio::task::spawn_blocking(move || verify_password(&cur_pw, &cur_hash))
+            .await
+            .unwrap_or(false);
+        if !valid {
+            return err(StatusCode::UNAUTHORIZED, "current_password is incorrect");
+        }
+    }
+    let db = state.db.clone();
+    let user = req.username.clone();
+    let new_pw = req.new_password.clone();
+    let res = tokio::task::spawn_blocking(move || db.update_admin_password(&user, &new_pw))
+        .await
+        .map_err(|e| format!("task join error: {e}"))
+        .and_then(|r| r);
+
+    match res {
         Ok(()) => {
-            state.telemetry.record_audit("admin", &actor, &format!("changed password for {}", req.username));
+            state.telemetry.record_audit(
+                "admin",
+                &actor,
+                &format!("changed password for {} (sessions rotated)", req.username),
+            );
             Json(json!({ "ok": true })).into_response()
         }
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e),
+        Err(e) => err(StatusCode::BAD_REQUEST, &e),
     }
 }
 
@@ -139,6 +183,7 @@ pub async fn handle_status(State(state): State<Arc<AppState>>, headers: HeaderMa
     if let Err(r) = require_admin(&state, &headers) {
         return r;
     }
+    let snap = state.db.snapshot();
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "paths": {
@@ -147,13 +192,13 @@ pub async fn handle_status(State(state): State<Arc<AppState>>, headers: HeaderMa
             "log_dir": state.config.log_dir,
             "archive_dir": state.config.archive_dir,
         },
-        "tls_enabled": state.config.tls_cert_file.is_some() && state.config.tls_key_file.is_some(),
+        "tls_enabled": state.config.tls_enabled(),
         "custom_ca_enabled": state.config.custom_ca_bundle.is_some(),
-        "settings": state.db.get_dynamic_settings(),
+        "settings": snap.settings,
         "owu": state.db.get_owu_config(),
-        "backends_count": state.db.list_backends().len(),
-        "discovered_models_count": state.db.list_discovered_models().len(),
-        "clients_count": state.db.list_clients().len(),
+        "backends_count": snap.backends.len(),
+        "discovered_models_count": snap.discovered_models.len(),
+        "clients_count": snap.clients.len(),
     }))
     .into_response()
 }
@@ -167,10 +212,11 @@ pub async fn handle_list_backends(
     if let Err(r) = require_admin(&state, &headers) {
         return r;
     }
+    let snap = state.db.snapshot();
     Json(json!({
-        "backends": state.db.list_backends(),
-        "discovered_models": state.db.list_discovered_models(),
-        "discovered_voices": state.db.list_discovered_voices(),
+        "backends": snap.backends,
+        "discovered_models": snap.discovered_models,
+        "discovered_voices": snap.discovered_voices,
     }))
     .into_response()
 }
@@ -214,11 +260,11 @@ pub async fn handle_upsert_backend(
             state
                 .telemetry
                 .record_audit("admin", &actor, &format!("upserted backend {}", b.name));
-            // Trigger immediate discovery in background
             let st = state.clone();
             let b_clone = b.clone();
             tokio::spawn(async move {
-                let changed = crate::discovery::poll_backend(&st.http, &st.db, &st.telemetry, &b_clone).await;
+                let changed =
+                    crate::discovery::poll_backend(&st.http, &st.db, &st.telemetry, &b_clone).await;
                 if changed && st.db.get_owu_config().enabled {
                     let _ = sync_open_webui(&st.http, &st.db, &st.telemetry, "auto").await;
                 }
@@ -263,10 +309,12 @@ pub async fn handle_poll_now(State(state): State<Arc<AppState>>, headers: Header
     } else {
         None
     };
+    let snap = state.db.snapshot();
     Json(json!({
         "changed": changed,
-        "backends": state.db.list_backends(),
-        "discovered_models": state.db.list_discovered_models(),
+        "backends": snap.backends,
+        "discovered_models": snap.discovered_models,
+        "discovered_voices": snap.discovered_voices,
         "owu_sync": owu_res,
     }))
     .into_response()
@@ -348,9 +396,11 @@ pub async fn handle_upsert_voice_alias(
     };
     match state.db.upsert_voice_alias(va) {
         Ok(v) => {
-            state
-                .telemetry
-                .record_audit("admin", &actor, &format!("upserted voice alias {}", v.alias_name));
+            state.telemetry.record_audit(
+                "admin",
+                &actor,
+                &format!("upserted voice alias {}", v.alias_name),
+            );
             Json(v).into_response()
         }
         Err(e) => err(StatusCode::BAD_REQUEST, &e),
@@ -387,9 +437,10 @@ pub async fn handle_list_clients(
     if let Err(r) = require_admin(&state, &headers) {
         return r;
     }
+    let snap = state.db.snapshot();
     Json(json!({
-        "clients": state.db.list_clients(),
-        "exposures": state.db.list_client_exposures(None),
+        "clients": snap.clients,
+        "exposures": snap.exposures,
     }))
     .into_response()
 }
@@ -433,6 +484,25 @@ pub async fn handle_delete_client(
         Ok(false) => err(StatusCode::NOT_FOUND, "client not found"),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e),
     }
+}
+
+#[derive(Deserialize)]
+pub struct ExposuresQuery {
+    pub client_id: Option<String>,
+}
+
+pub async fn handle_list_exposures(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<ExposuresQuery>,
+) -> Response {
+    if let Err(r) = require_admin(&state, &headers) {
+        return r;
+    }
+    Json(json!({
+        "exposures": state.db.list_client_exposures(q.client_id.as_deref())
+    }))
+    .into_response()
 }
 
 pub async fn handle_upsert_exposure(
@@ -490,7 +560,7 @@ pub async fn handle_list_keys(State(state): State<Arc<AppState>>, headers: Heade
 #[derive(Deserialize)]
 pub struct CreateKeyReq {
     pub name: String,
-    pub role: String, // admin | client
+    pub role: String,
     pub client_id: Option<String>,
 }
 
@@ -511,9 +581,11 @@ pub async fn handle_create_key(
     }
     match state.db.create_api_key(req.name, req.role, req.client_id) {
         Ok((record, plaintext)) => {
-            state
-                .telemetry
-                .record_audit("admin", &actor, &format!("created {} key {}", record.role, record.name));
+            state.telemetry.record_audit(
+                "admin",
+                &actor,
+                &format!("created {} key {}", record.role, record.name),
+            );
             Json(json!({ "record": record, "key": plaintext })).into_response()
         }
         Err(e) => err(StatusCode::BAD_REQUEST, &e),
@@ -568,6 +640,7 @@ pub async fn handle_set_settings(
     };
     match state.db.set_dynamic_settings(&ds) {
         Ok(()) => {
+            state.settings_notify.notify_waiters();
             state
                 .telemetry
                 .record_audit("admin", &actor, "updated dynamic settings");
@@ -587,11 +660,11 @@ pub async fn handle_set_owu(
         Err(r) => return r,
     };
     match state.db.set_owu_config(&cfg) {
-        Ok(()) => {
+        Ok(saved) => {
             state
                 .telemetry
                 .record_audit("admin", &actor, "updated Open WebUI sync config");
-            Json(cfg).into_response()
+            Json(saved).into_response()
         }
         Err(e) => err(StatusCode::BAD_REQUEST, &e),
     }
@@ -617,7 +690,17 @@ pub async fn handle_flush_now(State(state): State<Arc<AppState>>, headers: Heade
         Err(r) => return r,
     };
     let ds = state.db.get_dynamic_settings();
-    match state.telemetry.flush_and_archive(ds.archive_after_days) {
+    let telemetry = state.telemetry.clone();
+    let db = state.db.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        db.flush_key_last_used();
+        telemetry.flush_and_archive(ds.archive_after_days)
+    })
+    .await
+    .map_err(|e| format!("flush task failed: {e}"))
+    .and_then(|r| r);
+
+    match res {
         Ok(rep) => {
             state.telemetry.record_audit(
                 "flush",
@@ -667,7 +750,7 @@ pub async fn handle_get_body(
     }
     match state.telemetry.get_body_capture(&request_id) {
         Some(cap) => Json(cap).into_response(),
-        None => err(StatusCode::NOT_FOUND, "body capture not found (capture may be off)"),
+        None => err(StatusCode::NOT_FOUND, "body capture not found (capture may be off or evicted)"),
     }
 }
 
@@ -680,12 +763,12 @@ pub async fn handle_inspector_stream(
     }
     let rx = state.telemetry.subscribe_live();
     let stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
-            Ok(cap) => {
-                let data = serde_json::to_string(&cap).unwrap_or_default();
-                Some(Ok::<Event, Infallible>(Event::default().event("capture").data(data)))
-            }
-            Err(_) => None,
-        });
+        Ok(cap) => {
+            let data = serde_json::to_string(&cap).unwrap_or_default();
+            Some(Ok::<Event, Infallible>(Event::default().event("capture").data(data)))
+        }
+        Err(_) => None,
+    });
     Sse::new(stream)
         .keep_alive(KeepAlive::default())
         .into_response()
@@ -695,8 +778,8 @@ pub async fn handle_inspector_stream(
 
 pub async fn handle_metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Some(ref expected) = state.config.metrics_bearer_token {
-        let got = extract_bearer(&headers);
-        if got.as_deref() != Some(expected.as_str()) {
+        let got = extract_bearer(&headers).unwrap_or_default();
+        if !constant_time_eq(got.as_bytes(), expected.as_bytes()) {
             return err(StatusCode::UNAUTHORIZED, "invalid metrics bearer token");
         }
     }

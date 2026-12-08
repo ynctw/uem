@@ -16,8 +16,11 @@ pub struct RuntimeConfig {
     pub tls_key_file: Option<PathBuf>,
     pub custom_ca_bundle: Option<PathBuf>,
     pub admin_username: String,
+    #[serde(skip_serializing)]
     pub admin_password: Option<String>,
+    #[serde(skip_serializing)]
     pub metrics_bearer_token: Option<String>,
+    pub allow_unauthenticated_default: bool,
 }
 
 impl RuntimeConfig {
@@ -32,6 +35,11 @@ impl RuntimeConfig {
             env_str(k)
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(def)
+        };
+        let env_bool = |k: &str| {
+            env_str(k)
+                .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes"))
+                .unwrap_or(false)
         };
 
         Self {
@@ -50,7 +58,22 @@ impl RuntimeConfig {
             admin_username: env_str("UEM_ADMIN_USER").unwrap_or_else(|| "admin".to_string()),
             admin_password: env_str("UEM_ADMIN_PASSWORD"),
             metrics_bearer_token: env_str("UEM_METRICS_TOKEN"),
+            allow_unauthenticated_default: env_bool("UEM_ALLOW_UNAUTHENTICATED_DEFAULT"),
         }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.tls_cert_file.is_some() ^ self.tls_key_file.is_some() {
+            return Err(
+                "both UEM_TLS_CERT_FILE and UEM_TLS_KEY_FILE must be set together to enable TLS"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    pub fn tls_enabled(&self) -> bool {
+        self.tls_cert_file.is_some() && self.tls_key_file.is_some()
     }
 
     pub fn ensure_dirs(&self) -> std::io::Result<()> {

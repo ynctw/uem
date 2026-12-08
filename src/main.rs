@@ -17,8 +17,10 @@ use axum::{
 };
 use clap::{Parser, Subcommand};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Notify;
 use tower_http::cors::CorsLayer;
 
 #[derive(Parser, Debug)]
@@ -38,6 +40,8 @@ enum TopCommand {
         url: String,
         #[arg(long, env = "UEM_ADMIN_TOKEN")]
         token: String,
+        #[arg(long, env = "UEM_CUSTOM_CA_BUNDLE")]
+        ca_bundle: Option<PathBuf>,
         #[command(subcommand)]
         cmd: cli::CtlCommand,
     },
@@ -55,8 +59,13 @@ async fn main() {
                 std::process::exit(1);
             }
         }
-        TopCommand::Ctl { url, token, cmd } => {
-            if let Err(e) = cli::run_ctl(&url, &token, cmd).await {
+        TopCommand::Ctl {
+            url,
+            token,
+            ca_bundle,
+            cmd,
+        } => {
+            if let Err(e) = cli::run_ctl(&url, &token, ca_bundle.as_deref(), cmd).await {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }
@@ -74,6 +83,7 @@ async fn run_server() -> Result<(), String> {
         .init();
 
     let cfg = config::RuntimeConfig::from_env();
+    cfg.validate()?;
     cfg.ensure_dirs().map_err(|e| format!("create dirs: {e}"))?;
 
     let db_path = cfg.data_dir.join("config.db");
@@ -110,6 +120,7 @@ async fn run_server() -> Result<(), String> {
     let router: Arc<dyn traits::RouteResolver> =
         Arc::new(proxy::DeterministicRouteResolver { db: db.clone() });
     let interceptor: Arc<dyn traits::TrafficInterceptor> = Arc::new(traits::NoopInterceptor);
+    let settings_notify = Arc::new(Notify::new());
 
     let state = Arc::new(proxy::AppState {
         config: cfg.clone(),
@@ -118,57 +129,97 @@ async fn run_server() -> Result<(), String> {
         http: http.clone(),
         router,
         interceptor,
+        settings_notify: settings_notify.clone(),
     });
 
-    // Background discovery + Open WebUI sync poller
+    // Background discovery + Open WebUI sync poller (wakes immediately on settings change)
     {
         let st = state.clone();
         tokio::spawn(async move {
             loop {
                 let changed = discovery::poll_all_backends(&st.http, &st.db, &st.telemetry).await;
                 if changed && st.db.get_owu_config().enabled {
-                    if let Err(e) = owu::sync_open_webui(&st.http, &st.db, &st.telemetry, "auto").await {
+                    if let Err(e) =
+                        owu::sync_open_webui(&st.http, &st.db, &st.telemetry, "auto").await
+                    {
                         tracing::warn!(error = %e, "auto OWU sync failed");
                     }
                 }
                 let secs = st.db.get_dynamic_settings().poll_interval_seconds.max(5);
-                tokio::time::sleep(Duration::from_secs(secs)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(secs)) => {},
+                    _ = st.settings_notify.notified() => {},
+                }
             }
         });
     }
 
-    // Background scratch -> log_dir flush + 30-day archive rotator
+    // Background debounced API key last_used_at writer (every 60s, offloaded to spawn_blocking)
+    {
+        let db_bg = db.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                let db_c = db_bg.clone();
+                let _ = tokio::task::spawn_blocking(move || db_c.flush_key_last_used()).await;
+            }
+        });
+    }
+
+    // Background scratch -> log_dir flush + 30-day archive rotator (spawn_blocking + Notify wakeup)
     {
         let st = state.clone();
         tokio::spawn(async move {
             loop {
                 let ds = st.db.get_dynamic_settings();
                 let mins = ds.flush_interval_minutes.max(1);
-                tokio::time::sleep(Duration::from_secs(mins * 60)).await;
-                match st.telemetry.flush_and_archive(ds.archive_after_days) {
-                    Ok(rep) => {
-                        tracing::info!(
-                            flushed_requests = rep.flushed_requests,
-                            flushed_audits = rep.flushed_audits,
-                            archived_files = rep.archived_files,
-                            "periodic scratch flush complete"
-                        );
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(mins * 60)) => {
+                        let tel = st.telemetry.clone();
+                        let days = st.db.get_dynamic_settings().archive_after_days;
+                        match tokio::task::spawn_blocking(move || tel.flush_and_archive(days)).await {
+                            Ok(Ok(rep)) => {
+                                tracing::info!(
+                                    flushed_requests = rep.flushed_requests,
+                                    flushed_audits = rep.flushed_audits,
+                                    archived_files = rep.archived_files,
+                                    "periodic scratch flush complete"
+                                );
+                            }
+                            Ok(Err(e)) => tracing::error!(error = %e, "periodic scratch flush failed"),
+                            Err(e) => tracing::error!(error = %e, "flush task join error"),
+                        }
                     }
-                    Err(e) => tracing::error!(error = %e, "periodic scratch flush failed"),
+                    _ = st.settings_notify.notified() => {
+                        // Settings updated; loop immediately re-reads flush_interval_minutes
+                    }
                 }
             }
         });
     }
 
+    // Inference routes allow permissive CORS for browser harnesses; admin routes stay same-origin
+    let inference_routes = Router::new()
+        .route("/v1/models", get(proxy::handle_list_models))
+        .route("/v1/chat/completions", post(proxy::handle_chat_completions))
+        .route("/v1/completions", post(proxy::handle_completions))
+        .route("/v1/embeddings", post(proxy::handle_embeddings))
+        .route("/v1/audio/speech", post(proxy::handle_audio_speech))
+        .route("/v1/audio/transcriptions", post(proxy::handle_audio_transcriptions))
+        .route("/v1/audio/voices", get(proxy::handle_list_voices))
+        .route("/v1/voices", get(proxy::handle_list_voices))
+        .route("/v1/images/generations", post(proxy::handle_images_generations))
+        .route("/v1/images/edits", post(proxy::handle_images_edits))
+        .route("/v1/videos/generations", post(proxy::handle_videos_generations))
+        .route("/v1/videos/generations/{id}", get(proxy::handle_videos_status))
+        .layer(CorsLayer::permissive());
+
     let app = Router::new()
-        // Web GUI
         .route("/", get(admin_api::serve_index))
-        // Auth
         .route("/api/auth/login", post(admin_api::handle_login))
         .route("/api/auth/logout", post(admin_api::handle_logout))
         .route("/api/auth/me", get(admin_api::handle_me))
         .route("/api/auth/password", post(admin_api::handle_change_password))
-        // Admin REST API (100% parity with Web GUI and `uem ctl`)
         .route("/api/admin/status", get(admin_api::handle_status))
         .route(
             "/api/admin/backends",
@@ -194,7 +245,10 @@ async fn run_server() -> Result<(), String> {
             get(admin_api::handle_list_clients).post(admin_api::handle_upsert_client),
         )
         .route("/api/admin/clients/{id}", delete(admin_api::handle_delete_client))
-        .route("/api/admin/exposures", post(admin_api::handle_upsert_exposure))
+        .route(
+            "/api/admin/exposures",
+            get(admin_api::handle_list_exposures).post(admin_api::handle_upsert_exposure),
+        )
         .route("/api/admin/exposures/{id}", delete(admin_api::handle_delete_exposure))
         .route(
             "/api/admin/keys",
@@ -211,23 +265,9 @@ async fn run_server() -> Result<(), String> {
         .route("/api/admin/logs", get(admin_api::handle_get_logs))
         .route("/api/admin/logs/{request_id}/body", get(admin_api::handle_get_body))
         .route("/api/admin/inspector/stream", get(admin_api::handle_inspector_stream))
-        // Prometheus metrics
         .route("/metrics", get(admin_api::handle_metrics))
-        // Unified OpenAI-compatible inference endpoints (text, audio, image, video)
-        .route("/v1/models", get(proxy::handle_list_models))
-        .route("/v1/chat/completions", post(proxy::handle_chat_completions))
-        .route("/v1/completions", post(proxy::handle_completions))
-        .route("/v1/embeddings", post(proxy::handle_embeddings))
-        .route("/v1/audio/speech", post(proxy::handle_audio_speech))
-        .route("/v1/audio/transcriptions", post(proxy::handle_audio_transcriptions))
-        .route("/v1/audio/voices", get(proxy::handle_list_voices))
-        .route("/v1/voices", get(proxy::handle_list_voices))
-        .route("/v1/images/generations", post(proxy::handle_images_generations))
-        .route("/v1/images/edits", post(proxy::handle_images_edits))
-        .route("/v1/videos/generations", post(proxy::handle_videos_generations))
-        .route("/v1/videos/generations/{id}", get(proxy::handle_videos_status))
-        .layer(DefaultBodyLimit::max(128 * 1024 * 1024)) // 128 MB for audio/image uploads
-        .layer(CorsLayer::permissive())
+        .merge(inference_routes)
+        .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
         .with_state(state.clone());
 
     let addr: SocketAddr = cfg
@@ -235,24 +275,15 @@ async fn run_server() -> Result<(), String> {
         .parse()
         .map_err(|e| format!("invalid listen_addr '{}': {e}", cfg.listen_addr))?;
 
-    // Flush scratch logs on SIGTERM / Ctrl+C
-    let shutdown_state = state.clone();
     let handle = axum_server::Handle::new();
     let shutdown_handle = handle.clone();
     tokio::spawn(async move {
         shutdown_signal().await;
-        tracing::info!("shutdown signal received — flushing /scratch telemetry to disk");
-        let ds = shutdown_state.db.get_dynamic_settings();
-        if let Err(e) = shutdown_state
-            .telemetry
-            .flush_and_archive(ds.archive_after_days)
-        {
-            tracing::error!(error = %e, "shutdown flush failed");
-        }
-        shutdown_handle.graceful_shutdown(Some(Duration::from_secs(5)));
+        tracing::info!("shutdown signal received — draining in-flight requests before flush");
+        shutdown_handle.graceful_shutdown(Some(Duration::from_secs(10)));
     });
 
-    if let (Some(cert), Some(key)) = (&cfg.tls_cert_file, &cfg.tls_key_file) {
+    let serve_res = if let (Some(cert), Some(key)) = (&cfg.tls_cert_file, &cfg.tls_key_file) {
         tracing::info!(%addr, ?cert, "starting UEM with custom TLS");
         let tls_cfg = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key)
             .await
@@ -261,17 +292,37 @@ async fn run_server() -> Result<(), String> {
             .handle(handle)
             .serve(app.into_make_service())
             .await
-            .map_err(|e| format!("TLS server error: {e}"))?;
+            .map_err(|e| format!("TLS server error: {e}"))
     } else {
         tracing::info!(%addr, "starting UEM HTTP gateway");
         axum_server::bind(addr)
             .handle(handle)
             .serve(app.into_make_service())
             .await
-            .map_err(|e| format!("HTTP server error: {e}"))?;
+            .map_err(|e| format!("HTTP server error: {e}"))
+    };
+
+    // Drain completed — NOW flush debounced key timestamps + scratch telemetry to disk
+    let ds = state.db.get_dynamic_settings();
+    let db_final = state.db.clone();
+    let tel_final = state.telemetry.clone();
+    match tokio::task::spawn_blocking(move || {
+        db_final.flush_key_last_used();
+        tel_final.flush_and_archive(ds.archive_after_days)
+    })
+    .await
+    {
+        Ok(Ok(rep)) => tracing::info!(
+            flushed_requests = rep.flushed_requests,
+            flushed_audits = rep.flushed_audits,
+            archived_files = rep.archived_files,
+            "shutdown flush complete"
+        ),
+        Ok(Err(e)) => tracing::error!(error = %e, "shutdown flush failed"),
+        Err(e) => tracing::error!(error = %e, "shutdown flush task join error"),
     }
 
-    Ok(())
+    serve_res
 }
 
 async fn shutdown_signal() {
@@ -280,7 +331,9 @@ async fn shutdown_signal() {
     };
     #[cfg(unix)]
     let terminate = async {
-        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
             sig.recv().await;
         }
     };

@@ -1,8 +1,8 @@
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::fs::OpenOptions;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -51,7 +51,7 @@ pub struct BodyCapture {
 pub struct AuditLogEntry {
     pub id: i64,
     pub ts: String,
-    pub category: String, // health | sync | admin | flush
+    pub category: String,
     pub actor: String,
     pub message: String,
 }
@@ -80,6 +80,7 @@ struct MetricsState {
 #[derive(Clone)]
 pub struct TelemetryStore {
     scratch_conn: Arc<Mutex<Connection>>,
+    flush_lock: Arc<Mutex<()>>,
     log_dir: PathBuf,
     archive_dir: PathBuf,
     scratch_max_bodies: usize,
@@ -98,7 +99,8 @@ impl TelemetryStore {
         scratch_max_bodies: usize,
     ) -> Result<Self, String> {
         let db_path = scratch_dir.join("telemetry.db");
-        let conn = Connection::open(&db_path).map_err(|e| format!("open scratch telemetry db: {e}"))?;
+        let conn =
+            Connection::open(&db_path).map_err(|e| format!("open scratch telemetry db: {e}"))?;
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
@@ -126,6 +128,8 @@ impl TelemetryStore {
                 has_body INTEGER NOT NULL DEFAULT 0,
                 flushed INTEGER NOT NULL DEFAULT 0
             );
+            CREATE INDEX IF NOT EXISTS idx_req_flushed ON request_logs(flushed, id);
+            CREATE INDEX IF NOT EXISTS idx_req_client ON request_logs(client_name, id DESC);
 
             CREATE TABLE IF NOT EXISTS body_captures (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -151,6 +155,14 @@ impl TelemetryStore {
                 message TEXT NOT NULL,
                 flushed INTEGER NOT NULL DEFAULT 0
             );
+            CREATE INDEX IF NOT EXISTS idx_audit_flushed ON audit_logs(flushed, id);
+
+            CREATE TABLE IF NOT EXISTS video_jobs (
+                job_id TEXT PRIMARY KEY,
+                backend_id TEXT NOT NULL,
+                client_id TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
             ",
         )
         .map_err(|e| format!("init telemetry schema: {e}"))?;
@@ -159,6 +171,7 @@ impl TelemetryStore {
 
         Ok(Self {
             scratch_conn: Arc::new(Mutex::new(conn)),
+            flush_lock: Arc::new(Mutex::new(())),
             log_dir: log_dir.to_path_buf(),
             archive_dir: archive_dir.to_path_buf(),
             scratch_max_bodies,
@@ -174,10 +187,31 @@ impl TelemetryStore {
         self.live_tx.subscribe()
     }
 
+    pub fn record_video_job(&self, job_id: &str, backend_id: &str, client_id: &str) {
+        if let Ok(conn) = self.scratch_conn.lock() {
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO video_jobs (job_id, backend_id, client_id, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params![job_id, backend_id, client_id, Utc::now().to_rfc3339()],
+            );
+            let _ = conn.execute(
+                "DELETE FROM video_jobs WHERE job_id NOT IN (SELECT job_id FROM video_jobs ORDER BY created_at DESC LIMIT 2000)",
+                [],
+            );
+        }
+    }
+
+    pub fn lookup_video_job(&self, job_id: &str) -> Option<(String, String)> {
+        let conn = self.scratch_conn.lock().ok()?;
+        conn.query_row(
+            "SELECT backend_id, client_id FROM video_jobs WHERE job_id = ?1",
+            params![job_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok()
+    }
+
     pub fn record_request(&self, entry: &RequestLogEntry, body: Option<BodyCapture>) {
-        // Update Prometheus atomics/maps
-        {
-            let mut m = self.metrics.lock().unwrap();
+        if let Ok(mut m) = self.metrics.lock() {
             *m.requests
                 .entry((
                     entry.client_name.clone(),
@@ -206,9 +240,7 @@ impl TelemetryStore {
             }
         }
 
-        // Write to /scratch/telemetry.db (RAM disk)
-        {
-            let conn = self.scratch_conn.lock().unwrap();
+        if let Ok(conn) = self.scratch_conn.lock() {
             let _ = conn.execute(
                 "INSERT OR REPLACE INTO request_logs
                  (ts, request_id, client_name, endpoint, requested_model, backend_id, upstream_model, voice_in, voice_out, stream, status, ttft_ms, total_ms, prompt_tokens, completion_tokens, error, has_body, flushed)
@@ -254,8 +286,14 @@ impl TelemetryStore {
                         b.total_ms as i64,
                     ],
                 );
-                // Enforce scratch ring-buffer cap
                 let max_b = self.scratch_max_bodies as i64;
+                // Clear has_body for evicted rows before deleting them
+                let _ = conn.execute(
+                    "UPDATE request_logs SET has_body = 0 WHERE request_id IN (
+                        SELECT request_id FROM body_captures WHERE id NOT IN (SELECT id FROM body_captures ORDER BY id DESC LIMIT ?1)
+                     )",
+                    params![max_b],
+                );
                 let _ = conn.execute(
                     "DELETE FROM body_captures WHERE id NOT IN (SELECT id FROM body_captures ORDER BY id DESC LIMIT ?1)",
                     params![max_b],
@@ -270,23 +308,40 @@ impl TelemetryStore {
 
     pub fn record_audit(&self, category: &str, actor: &str, message: &str) {
         let ts = Utc::now().to_rfc3339();
-        let conn = self.scratch_conn.lock().unwrap();
-        let _ = conn.execute(
-            "INSERT INTO audit_logs (ts, category, actor, message, flushed) VALUES (?1, ?2, ?3, ?4, 0)",
-            params![ts, category, actor, message],
-        );
+        if let Ok(conn) = self.scratch_conn.lock() {
+            let _ = conn.execute(
+                "INSERT INTO audit_logs (ts, category, actor, message, flushed) VALUES (?1, ?2, ?3, ?4, 0)",
+                params![ts, category, actor, message],
+            );
+        }
     }
 
     pub fn set_backend_gauge(&self, backend_name: &str, kind: &str, up: bool) {
-        let mut m = self.metrics.lock().unwrap();
-        m.backend_up
-            .insert((backend_name.to_string(), kind.to_string()), if up { 1 } else { 0 });
+        if let Ok(mut m) = self.metrics.lock() {
+            m.backend_up.insert(
+                (backend_name.to_string(), kind.to_string()),
+                if up { 1 } else { 0 },
+            );
+        }
     }
 
     pub fn set_model_context_gauge(&self, backend_name: &str, model: &str, ctx: i64) {
-        let mut m = self.metrics.lock().unwrap();
-        m.model_context
-            .insert((backend_name.to_string(), model.to_string()), ctx);
+        if let Ok(mut m) = self.metrics.lock() {
+            m.model_context
+                .insert((backend_name.to_string(), model.to_string()), ctx);
+        }
+    }
+
+    /// Removes stale Prometheus gauges for deleted backends or unloaded models.
+    pub fn prune_metrics(
+        &self,
+        live_backends: &HashSet<(String, String)>,
+        live_models: &HashSet<(String, String)>,
+    ) {
+        if let Ok(mut m) = self.metrics.lock() {
+            m.backend_up.retain(|k, _| live_backends.contains(k));
+            m.model_context.retain(|k, _| live_models.contains(k));
+        }
     }
 
     pub fn inc_owu_sync(&self, ok: bool) {
@@ -298,7 +353,9 @@ impl TelemetryStore {
     }
 
     pub fn list_recent_requests(&self, limit: usize, client: Option<&str>) -> Vec<RequestLogEntry> {
-        let conn = self.scratch_conn.lock().unwrap();
+        let Ok(conn) = self.scratch_conn.lock() else {
+            return vec![];
+        };
         let sql = if client.is_some() {
             "SELECT id, ts, request_id, client_name, endpoint, requested_model, backend_id, upstream_model, voice_in, voice_out, stream, status, ttft_ms, total_ms, prompt_tokens, completion_tokens, error, has_body
              FROM request_logs WHERE client_name = ?1 ORDER BY id DESC LIMIT ?2"
@@ -306,7 +363,9 @@ impl TelemetryStore {
             "SELECT id, ts, request_id, client_name, endpoint, requested_model, backend_id, upstream_model, voice_in, voice_out, stream, status, ttft_ms, total_ms, prompt_tokens, completion_tokens, error, has_body
              FROM request_logs ORDER BY id DESC LIMIT ?1"
         };
-        let mut stmt = conn.prepare(sql).unwrap();
+        let Ok(mut stmt) = conn.prepare(sql) else {
+            return vec![];
+        };
         let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<RequestLogEntry> {
             Ok(RequestLogEntry {
                 id: r.get(0)?,
@@ -331,19 +390,17 @@ impl TelemetryStore {
         };
         if let Some(c) = client {
             stmt.query_map(params![c, limit as i64], map_row)
-                .unwrap()
-                .filter_map(Result::ok)
-                .collect()
+                .map(|rows| rows.filter_map(Result::ok).collect())
+                .unwrap_or_default()
         } else {
             stmt.query_map(params![limit as i64], map_row)
-                .unwrap()
-                .filter_map(Result::ok)
-                .collect()
+                .map(|rows| rows.filter_map(Result::ok).collect())
+                .unwrap_or_default()
         }
     }
 
     pub fn get_body_capture(&self, request_id: &str) -> Option<BodyCapture> {
-        let conn = self.scratch_conn.lock().unwrap();
+        let conn = self.scratch_conn.lock().ok()?;
         conn.query_row(
             "SELECT request_id, ts, client_name, endpoint, requested_model, upstream_model, raw_request, rewritten_request, raw_response, status, ttft_ms, total_ms
              FROM body_captures WHERE request_id = ?1",
@@ -369,10 +426,14 @@ impl TelemetryStore {
     }
 
     pub fn list_recent_audits(&self, limit: usize) -> Vec<AuditLogEntry> {
-        let conn = self.scratch_conn.lock().unwrap();
-        let mut stmt = conn
-            .prepare("SELECT id, ts, category, actor, message FROM audit_logs ORDER BY id DESC LIMIT ?1")
-            .unwrap();
+        let Ok(conn) = self.scratch_conn.lock() else {
+            return vec![];
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, ts, category, actor, message FROM audit_logs ORDER BY id DESC LIMIT ?1",
+        ) else {
+            return vec![];
+        };
         stmt.query_map(params![limit as i64], |r| {
             Ok(AuditLogEntry {
                 id: r.get(0)?,
@@ -382,22 +443,27 @@ impl TelemetryStore {
                 message: r.get(4)?,
             })
         })
-        .unwrap()
-        .filter_map(Result::ok)
-        .collect()
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default()
     }
 
-    /// Flushes unflushed stats and audit rows from /scratch/telemetry.db to daily JSONL
-    /// files in `log_dir`, then compresses files older than `archive_after_days` into
-    /// `archive_dir` as `.jsonl.zst`.
+    /// Serialized (mutex-guarded) flush from /scratch/telemetry.db to date-bucketed JSONL
+    /// files in `log_dir`, then streaming zstd-compression of files older than `archive_after_days`.
     pub fn flush_and_archive(&self, archive_after_days: u64) -> Result<FlushReport, String> {
+        let _guard = self
+            .flush_lock
+            .lock()
+            .map_err(|_| "flush lock poisoned".to_string())?;
         let now = Utc::now();
-        let day_tag = now.format("%Y-%m-%d").to_string();
+        let fallback_day = now.format("%Y-%m-%d").to_string();
         std::fs::create_dir_all(&self.log_dir).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(&self.archive_dir).map_err(|e| e.to_string())?;
 
         let (reqs, audits) = {
-            let conn = self.scratch_conn.lock().unwrap();
+            let conn = self
+                .scratch_conn
+                .lock()
+                .map_err(|_| "scratch db lock poisoned".to_string())?;
             let mut rstmt = conn
                 .prepare(
                     "SELECT id, ts, request_id, client_name, endpoint, requested_model, backend_id, upstream_model, voice_in, voice_out, stream, status, ttft_ms, total_ms, prompt_tokens, completion_tokens, error, has_body
@@ -452,47 +518,71 @@ impl TelemetryStore {
         };
 
         if !reqs.is_empty() {
-            let p = self.log_dir.join(format!("requests-{day_tag}.jsonl"));
-            let mut f = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&p)
-                .map_err(|e| e.to_string())?;
+            let mut by_day: BTreeMap<String, Vec<&RequestLogEntry>> = BTreeMap::new();
             for r in &reqs {
-                writeln!(f, "{}", serde_json::to_string(r).unwrap()).map_err(|e| e.to_string())?;
+                let day = date_bucket(&r.ts, &fallback_day);
+                by_day.entry(day).or_default().push(r);
+            }
+            for (day, rows) in by_day {
+                let p = self.log_dir.join(format!("requests-{day}.jsonl"));
+                let mut f = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&p)
+                    .map_err(|e| e.to_string())?;
+                for r in rows {
+                    if let Ok(line) = serde_json::to_string(r) {
+                        writeln!(f, "{line}").map_err(|e| e.to_string())?;
+                    }
+                }
             }
             let max_id = reqs.last().unwrap().id;
-            let conn = self.scratch_conn.lock().unwrap();
-            let _ = conn.execute(
-                "UPDATE request_logs SET flushed = 1 WHERE id <= ?1",
-                params![max_id],
-            );
-            // Keep last 10,000 rows in scratch for fast GUI queries
-            let _ = conn.execute(
-                "DELETE FROM request_logs WHERE flushed = 1 AND id NOT IN (SELECT id FROM request_logs ORDER BY id DESC LIMIT 10000)",
-                [],
-            );
+            if let Ok(conn) = self.scratch_conn.lock() {
+                let _ = conn.execute(
+                    "UPDATE request_logs SET flushed = 1 WHERE id <= ?1",
+                    params![max_id],
+                );
+                let _ = conn.execute(
+                    "DELETE FROM request_logs WHERE flushed = 1 AND id NOT IN (SELECT id FROM request_logs ORDER BY id DESC LIMIT 10000)",
+                    [],
+                );
+            }
         }
 
         if !audits.is_empty() {
-            let p = self.log_dir.join(format!("audit-{day_tag}.jsonl"));
-            let mut f = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&p)
-                .map_err(|e| e.to_string())?;
+            let mut by_day: BTreeMap<String, Vec<&AuditLogEntry>> = BTreeMap::new();
             for a in &audits {
-                writeln!(f, "{}", serde_json::to_string(a).unwrap()).map_err(|e| e.to_string())?;
+                let day = date_bucket(&a.ts, &fallback_day);
+                by_day.entry(day).or_default().push(a);
+            }
+            for (day, rows) in by_day {
+                let p = self.log_dir.join(format!("audit-{day}.jsonl"));
+                let mut f = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&p)
+                    .map_err(|e| e.to_string())?;
+                for a in rows {
+                    if let Ok(line) = serde_json::to_string(a) {
+                        writeln!(f, "{line}").map_err(|e| e.to_string())?;
+                    }
+                }
             }
             let max_id = audits.last().unwrap().id;
-            let conn = self.scratch_conn.lock().unwrap();
-            let _ = conn.execute(
-                "UPDATE audit_logs SET flushed = 1 WHERE id <= ?1",
-                params![max_id],
-            );
+            if let Ok(conn) = self.scratch_conn.lock() {
+                let _ = conn.execute(
+                    "UPDATE audit_logs SET flushed = 1 WHERE id <= ?1",
+                    params![max_id],
+                );
+                // Prune flushed audits on tmpfs so /scratch never fills up
+                let _ = conn.execute(
+                    "DELETE FROM audit_logs WHERE flushed = 1 AND id NOT IN (SELECT id FROM audit_logs ORDER BY id DESC LIMIT 5000)",
+                    [],
+                );
+            }
         }
 
-        // Archive .jsonl files older than `archive_after_days` into archive_dir as .jsonl.zst
+        // Streaming zstd compression for .jsonl files older than archive_after_days
         let cutoff = now - ChronoDuration::days(archive_after_days as i64);
         let mut archived_files = 0usize;
         if let Ok(entries) = std::fs::read_dir(&self.log_dir) {
@@ -505,14 +595,11 @@ impl TelemetryStore {
                 let Ok(modified) = meta.modified() else { continue };
                 let mod_dt: DateTime<Utc> = modified.into();
                 if mod_dt < cutoff {
-                    let fname = path.file_name().unwrap().to_string_lossy();
-                    let out_path = self.archive_dir.join(format!("{fname}.zst"));
-                    if let Ok(bytes) = std::fs::read(&path) {
-                        if let Ok(compressed) = zstd::encode_all(&bytes[..], 3) {
-                            if std::fs::write(&out_path, compressed).is_ok() {
-                                let _ = std::fs::remove_file(&path);
-                                archived_files += 1;
-                            }
+                    if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
+                        let out_path = self.archive_dir.join(format!("{fname}.zst"));
+                        if compress_file_streaming(&path, &out_path).is_ok() {
+                            let _ = std::fs::remove_file(&path);
+                            archived_files += 1;
                         }
                     }
                 }
@@ -529,7 +616,9 @@ impl TelemetryStore {
     }
 
     pub fn render_prometheus(&self) -> String {
-        let m = self.metrics.lock().unwrap();
+        let Ok(m) = self.metrics.lock() else {
+            return String::new();
+        };
         let mut out = String::with_capacity(4096);
 
         out.push_str("# HELP uem_requests_total Total inference requests handled by UEM\n");
@@ -630,8 +719,28 @@ impl TelemetryStore {
     }
 }
 
+fn date_bucket(ts: &str, fallback: &str) -> String {
+    if ts.len() >= 10 && ts.as_bytes()[4] == b'-' && ts.as_bytes()[7] == b'-' {
+        ts[..10].to_string()
+    } else {
+        fallback.to_string()
+    }
+}
+
+fn compress_file_streaming(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut input = File::open(src)?;
+    let output = File::create(dst)?;
+    let mut encoder = zstd::stream::Encoder::new(output, 3)?;
+    std::io::copy(&mut input, &mut encoder)?;
+    encoder.finish()?;
+    Ok(())
+}
+
 fn esc(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
 }
 
 #[cfg(test)]
@@ -649,7 +758,7 @@ mod tests {
 
         let entry = RequestLogEntry {
             id: 0,
-            ts: Utc::now().to_rfc3339(),
+            ts: "2026-12-08T23:59:59Z".into(),
             request_id: "req-1".into(),
             client_name: "owu".into(),
             endpoint: "/v1/chat/completions".into(),
@@ -673,6 +782,7 @@ mod tests {
 
         let rep = store.flush_and_archive(30).unwrap();
         assert_eq!(rep.flushed_requests, 1);
+        assert!(logs.join("requests-2026-12-08.jsonl").exists());
 
         let prom = store.render_prometheus();
         assert!(prom.contains("uem_requests_total"));

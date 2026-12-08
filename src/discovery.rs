@@ -1,8 +1,10 @@
 use crate::db::{Backend, ConfigDb, DiscoveredModel};
 use crate::telemetry::TelemetryStore;
 use chrono::Utc;
+use futures_util::future::join_all;
 use reqwest::Client;
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 fn add_auth(req: reqwest::RequestBuilder, api_key: &Option<String>) -> reqwest::RequestBuilder {
@@ -42,7 +44,7 @@ fn infer_modality(backend_kind: &str, model_id: &str) -> String {
 }
 
 /// Polls a single backend for models, context lengths, and (for TTS) voices.
-/// Returns `true` if any model or context length changed.
+/// Returns `true` if any model was added, removed, or changed its context length.
 pub async fn poll_backend(
     client: &Client,
     db: &ConfigDb,
@@ -59,35 +61,45 @@ pub async fn poll_backend(
         client.get(&models_url).timeout(Duration::from_secs(8)),
         &backend.api_key,
     );
-    let resp = match req.send().await {
-        Ok(r) => r,
-        Err(e) => {
-            let msg = format!("unreachable: {e}");
-            if backend.healthy {
-                telemetry.record_audit("health", "discovery", &format!("{} DOWN: {}", backend.name, msg));
-            }
-            db.update_backend_health(&backend.id, false, Some(&msg));
-            telemetry.set_backend_gauge(&backend.name, &backend.kind, false);
-            return false;
-        }
-    };
 
-    if !resp.status().is_success() {
-        let msg = format!("HTTP {}", resp.status());
+    let mut models_ok = false;
+    let mut items: Vec<Value> = Vec::new();
+    let mut last_err: Option<String> = None;
+
+    match req.send().await {
+        Ok(r) if r.status().is_success() => match r.json::<Value>().await {
+            Ok(body) => {
+                models_ok = true;
+                items = body
+                    .get("data")
+                    .and_then(|d| d.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+            }
+            Err(e) => last_err = Some(format!("invalid JSON from /v1/models: {e}")),
+        },
+        Ok(r) => last_err = Some(format!("HTTP {}", r.status())),
+        Err(e) => last_err = Some(format!("unreachable: {e}")),
+    }
+
+    // For TTS backends, probe voices even if /v1/models returned 404
+    let mut tts_voices: Option<Vec<String>> = None;
+    if backend.kind == "tts" {
+        if let Some(voices) = probe_tts_voices(client, backend).await {
+            tts_voices = Some(voices);
+        }
+    }
+
+    let is_up = models_ok || tts_voices.is_some();
+    if !is_up {
+        let msg = last_err.unwrap_or_else(|| "unreachable".to_string());
+        if backend.healthy {
+            telemetry.record_audit("health", "discovery", &format!("{} DOWN: {}", backend.name, msg));
+        }
         db.update_backend_health(&backend.id, false, Some(&msg));
         telemetry.set_backend_gauge(&backend.name, &backend.kind, false);
         return false;
     }
-
-    let body: Value = match resp.json().await {
-        Ok(v) => v,
-        Err(e) => {
-            let msg = format!("invalid JSON from /v1/models: {e}");
-            db.update_backend_health(&backend.id, false, Some(&msg));
-            telemetry.set_backend_gauge(&backend.name, &backend.kind, false);
-            return false;
-        }
-    };
 
     if !backend.healthy {
         telemetry.record_audit("health", "discovery", &format!("{} UP", backend.name));
@@ -95,16 +107,17 @@ pub async fn poll_backend(
     db.update_backend_health(&backend.id, true, None);
     telemetry.set_backend_gauge(&backend.name, &backend.kind, true);
 
+    if let Some(voices) = tts_voices {
+        db.replace_discovered_voices(&backend.id, &voices);
+    }
+
+    if !models_ok {
+        return false;
+    }
+
     let now = Utc::now().to_rfc3339();
     let mut fallback_ctx: Option<i64> = None;
 
-    let items = body
-        .get("data")
-        .and_then(|d| d.as_array())
-        .cloned()
-        .unwrap_or_default();
-
-    // If any text model is missing context_length in /v1/models, probe backend-specific fallback once.
     let needs_fallback = matches!(
         backend.kind.as_str(),
         "llamacpp" | "basalt" | "vllm" | "sglang" | "generic"
@@ -117,7 +130,7 @@ pub async fn poll_backend(
     }
 
     let prev = db.list_discovered_models();
-    let prev_map: std::collections::HashMap<String, Option<i64>> = prev
+    let prev_map: HashMap<String, Option<i64>> = prev
         .into_iter()
         .filter(|m| m.backend_id == backend.id)
         .map(|m| (m.upstream_id, m.context_length))
@@ -162,16 +175,11 @@ pub async fn poll_backend(
         });
     }
 
-    db.replace_discovered_models(&backend.id, &discovered);
-
-    // For TTS backends, probe standard community voice endpoints
-    if backend.kind == "tts" {
-        let voices = probe_tts_voices(client, backend).await;
-        if !voices.is_empty() {
-            db.replace_discovered_voices(&backend.id, &voices);
-        }
+    if prev_map.len() != discovered.len() {
+        changed = true;
     }
 
+    db.replace_discovered_models(&backend.id, &discovered);
     changed
 }
 
@@ -206,7 +214,7 @@ async fn probe_fallback_context(client: &Client, backend: &Backend) -> Option<i6
     None
 }
 
-async fn probe_tts_voices(client: &Client, backend: &Backend) -> Vec<String> {
+async fn probe_tts_voices(client: &Client, backend: &Backend) -> Option<Vec<String>> {
     let base = backend.base_url.trim_end_matches('/');
     for path in ["/v1/audio/voices", "/v1/voices"] {
         let url = format!("{base}{path}");
@@ -235,22 +243,44 @@ async fn probe_tts_voices(client: &Client, backend: &Backend) -> Vec<String> {
                     out.push(s.to_string());
                 }
             }
-            if !out.is_empty() {
-                return out;
-            }
+            return Some(out);
         }
     }
-    Vec::new()
+    None
 }
 
+/// Polls all configured backends concurrently and prunes stale Prometheus gauges.
 pub async fn poll_all_backends(client: &Client, db: &ConfigDb, telemetry: &TelemetryStore) -> bool {
     let backends = db.list_backends();
-    let mut any_changed = false;
-    for b in &backends {
-        if poll_backend(client, db, telemetry, b).await {
-            any_changed = true;
-        }
-    }
+    let futs = backends
+        .iter()
+        .map(|b| poll_backend(client, db, telemetry, b));
+    let results = join_all(futs).await;
+    let any_changed = results.into_iter().any(|c| c);
+
+    // Prune deleted backends / unloaded models from Prometheus gauges
+    let snap = db.snapshot();
+    let backend_name_by_id: HashMap<&str, &str> = snap
+        .backends
+        .iter()
+        .map(|b| (b.id.as_str(), b.name.as_str()))
+        .collect();
+    let live_backends: HashSet<(String, String)> = snap
+        .backends
+        .iter()
+        .map(|b| (b.name.clone(), b.kind.clone()))
+        .collect();
+    let live_models: HashSet<(String, String)> = snap
+        .discovered_models
+        .iter()
+        .filter_map(|m| {
+            backend_name_by_id
+                .get(m.backend_id.as_str())
+                .map(|bname| ((*bname).to_string(), m.upstream_id.clone()))
+        })
+        .collect();
+    telemetry.prune_metrics(&live_backends, &live_models);
+
     any_changed
 }
 

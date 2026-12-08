@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use axum::{
     body::Body,
     extract::{Multipart, Path, State},
-    http::{HeaderMap, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -19,10 +19,14 @@ use chrono::Utc;
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
+use tokio::sync::Notify;
 use uuid::Uuid;
+
+const MAX_CAPTURE_BYTES: usize = 512 * 1024;
+const MAX_SSE_LINE_BYTES: usize = 64 * 1024;
 
 pub struct AppState {
     pub config: crate::config::RuntimeConfig,
@@ -31,10 +35,10 @@ pub struct AppState {
     pub http: Client,
     pub router: Arc<dyn RouteResolver>,
     pub interceptor: Arc<dyn TrafficInterceptor>,
+    pub settings_notify: Arc<Notify>,
 }
 
-/// v1 strict deterministic router: resolves explicit client exposures, model aliases,
-/// voice aliases, or direct passthrough matches—zero hidden failover or auto-routing.
+/// v1 strict deterministic router operating entirely on the lock-free `ArcSwap` snapshot.
 pub struct DeterministicRouteResolver {
     pub db: ConfigDb,
 }
@@ -42,19 +46,24 @@ pub struct DeterministicRouteResolver {
 #[async_trait]
 impl RouteResolver for DeterministicRouteResolver {
     async fn resolve(&self, ctx: &RouteRequestContext) -> Result<RouteDecision, RouteError> {
-        let backends = self.db.list_backends();
-        let client = self
-            .db
-            .get_client(&ctx.client_id)
-            .ok_or_else(|| RouteError::Forbidden("unknown client profile".into()))?;
-        let exposures = self.db.list_client_exposures(Some(&client.id));
-        let aliases = self.db.list_model_aliases();
-        let discovered = self.db.list_discovered_models();
-        let voice_aliases = self.db.list_voice_aliases();
-
-        let exposure = exposures
+        let snap = self.db.snapshot();
+        let enabled_backends: HashMap<&str, &crate::db::Backend> = snap
+            .backends
             .iter()
-            .find(|e| e.enabled && e.model_name == ctx.requested_model);
+            .filter(|b| b.enabled)
+            .map(|b| (b.id.as_str(), b))
+            .collect();
+
+        let client = snap
+            .clients
+            .iter()
+            .find(|c| c.id == ctx.client_id && c.enabled)
+            .ok_or_else(|| RouteError::Forbidden("unknown or disabled client profile".into()))?;
+
+        let exposure = snap
+            .exposures
+            .iter()
+            .find(|e| e.enabled && e.client_id == client.id && e.model_name == ctx.requested_model);
 
         if !client.allow_all_models && exposure.is_none() {
             return Err(RouteError::Forbidden(format!(
@@ -63,31 +72,43 @@ impl RouteResolver for DeterministicRouteResolver {
             )));
         }
 
-        // Resolve voice alias first if present (TTS)
         let matched_voice_alias = ctx.requested_voice.as_ref().and_then(|v| {
-            voice_aliases
+            snap.voice_aliases
                 .iter()
-                .find(|va| va.enabled && va.alias_name == *v)
+                .find(|va| va.enabled && va.alias_name == *v && enabled_backends.contains_key(va.backend_id.as_str()))
         });
 
         let mut merged_params = client.default_params.clone();
 
-        // 1. Explicit backend+upstream on client exposure
-        let (backend_id, upstream_model) = if let Some(ex) = exposure {
+        // For /v1/audio/speech, if a voice alias explicitly pins a backend/model, honor it first
+        let (backend_id, upstream_model) = if ctx.endpoint == "/v1/audio/speech"
+            && matched_voice_alias.is_some()
+        {
+            let va = matched_voice_alias.unwrap();
+            if let Some(ex) = exposure {
+                merge_json_obj(&mut merged_params, &ex.param_overrides);
+            }
+            let um = va
+                .upstream_model
+                .clone()
+                .unwrap_or_else(|| ctx.requested_model.clone());
+            (va.backend_id.clone(), um)
+        } else if let Some(ex) = exposure {
             merge_json_obj(&mut merged_params, &ex.param_overrides);
             if let (Some(bid), Some(um)) = (&ex.backend_id, &ex.upstream_model) {
                 (bid.clone(), um.clone())
-            } else if let Some(a) = aliases
+            } else if let Some(a) = snap
+                .model_aliases
                 .iter()
                 .find(|a| a.enabled && a.alias_name == ctx.requested_model)
             {
                 merge_json_obj(&mut merged_params, &a.default_params);
                 merge_json_obj(&mut merged_params, &ex.param_overrides);
                 (a.backend_id.clone(), a.upstream_model.clone())
-            } else if let Some(d) = discovered
-                .iter()
-                .find(|d| d.upstream_id == ctx.requested_model)
-            {
+            } else if let Some(d) = snap.discovered_models.iter().find(|d| {
+                d.upstream_id == ctx.requested_model
+                    && enabled_backends.contains_key(d.backend_id.as_str())
+            }) {
                 (d.backend_id.clone(), d.upstream_id.clone())
             } else {
                 return Err(RouteError::NotFound(format!(
@@ -95,25 +116,23 @@ impl RouteResolver for DeterministicRouteResolver {
                     ctx.requested_model
                 )));
             }
-        } else if let Some(a) = aliases
+        } else if let Some(a) = snap
+            .model_aliases
             .iter()
             .find(|a| a.enabled && a.alias_name == ctx.requested_model)
         {
-            // 2. Global model alias
             merge_json_obj(&mut merged_params, &a.default_params);
             (a.backend_id.clone(), a.upstream_model.clone())
         } else if let Some(va) = matched_voice_alias {
-            // 3. Voice alias carrying a backend/model mapping
             let um = va
                 .upstream_model
                 .clone()
                 .unwrap_or_else(|| ctx.requested_model.clone());
             (va.backend_id.clone(), um)
-        } else if let Some(d) = discovered
-            .iter()
-            .find(|d| d.upstream_id == ctx.requested_model)
-        {
-            // 4. Direct passthrough to discovered upstream model
+        } else if let Some(d) = snap.discovered_models.iter().find(|d| {
+            d.upstream_id == ctx.requested_model
+                && enabled_backends.contains_key(d.backend_id.as_str())
+        }) {
             (d.backend_id.clone(), d.upstream_id.clone())
         } else {
             return Err(RouteError::NotFound(format!(
@@ -122,11 +141,14 @@ impl RouteResolver for DeterministicRouteResolver {
             )));
         };
 
-        let backend = backends
-            .into_iter()
-            .find(|b| b.id == backend_id && b.enabled)
+        let backend = enabled_backends
+            .get(backend_id.as_str())
+            .copied()
             .ok_or_else(|| {
-                RouteError::BackendOffline(format!("backend '{}' is disabled or missing", backend_id))
+                RouteError::BackendOffline(format!(
+                    "backend '{}' is disabled or missing",
+                    backend_id
+                ))
             })?;
 
         let upstream_voice = matched_voice_alias
@@ -134,10 +156,10 @@ impl RouteResolver for DeterministicRouteResolver {
             .or_else(|| ctx.requested_voice.clone());
 
         Ok(RouteDecision {
-            backend_id: backend.id,
-            backend_name: backend.name,
-            backend_base_url: backend.base_url,
-            backend_api_key: backend.api_key,
+            backend_id: backend.id.clone(),
+            backend_name: backend.name.clone(),
+            backend_base_url: backend.base_url.clone(),
+            backend_api_key: backend.api_key.clone(),
             upstream_model,
             upstream_voice,
             param_overrides: merged_params,
@@ -155,45 +177,31 @@ fn merge_json_obj(dst: &mut Value, src: &Value) {
 }
 
 fn resolve_client(state: &AppState, headers: &HeaderMap) -> Result<ClientProfile, Response> {
+    let snap = state.db.snapshot();
+
     if let Some(token) = extract_bearer(headers) {
         if let Some(key) = state.db.authenticate_key(&token) {
             if let Some(cid) = key.client_id {
-                if let Some(cp) = state.db.get_client(&cid) {
+                if let Some(cp) = snap.clients.iter().find(|c| c.id == cid) {
                     if cp.enabled {
-                        return Ok(cp);
+                        return Ok(cp.clone());
                     }
                     return Err(json_err(StatusCode::FORBIDDEN, "client profile disabled"));
                 }
             }
-            // Admin key calling /v1/* uses default client profile
             if key.role == "admin" {
-                if let Some(cp) = state
-                    .db
-                    .list_clients()
-                    .into_iter()
-                    .find(|c| c.name == "default")
-                {
-                    return Ok(cp);
+                if let Some(cp) = snap.clients.iter().find(|c| c.name == "default" && c.enabled) {
+                    return Ok(cp.clone());
                 }
             }
         }
         return Err(json_err(StatusCode::UNAUTHORIZED, "invalid API key"));
     }
 
-    // If no client keys exist yet, allow unauthenticated access on default profile for easy first-run testing
-    let has_client_keys = state
-        .db
-        .list_api_keys()
-        .iter()
-        .any(|k| k.role == "client" && k.enabled);
-    if !has_client_keys {
-        if let Some(cp) = state
-            .db
-            .list_clients()
-            .into_iter()
-            .find(|c| c.name == "default" && c.enabled)
-        {
-            return Ok(cp);
+    // Fail closed by default; only allow unauthenticated default access if explicitly opted in via env
+    if state.config.allow_unauthenticated_default {
+        if let Some(cp) = snap.clients.iter().find(|c| c.name == "default" && c.enabled) {
+            return Ok(cp.clone());
         }
     }
     Err(json_err(
@@ -210,6 +218,80 @@ fn json_err(status: StatusCode, msg: &str) -> Response {
         .into_response()
 }
 
+fn truncate_str(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...[truncated {}B]", &s[..end], s.len() - end)
+}
+
+pub fn is_valid_job_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.contains("..")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Incremental SSE line buffer for extracting `usage` tokens safely across TCP chunk boundaries.
+#[derive(Default)]
+struct SseUsageParser {
+    buf: Vec<u8>,
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+}
+
+impl SseUsageParser {
+    fn feed(&mut self, chunk: &[u8]) {
+        for &b in chunk {
+            if b == b'\n' {
+                self.process_line();
+                self.buf.clear();
+            } else if self.buf.len() < MAX_SSE_LINE_BYTES {
+                self.buf.push(b);
+            }
+        }
+    }
+
+    fn finish(&mut self) {
+        if !self.buf.is_empty() {
+            self.process_line();
+            self.buf.clear();
+        }
+    }
+
+    fn process_line(&mut self) {
+        let Ok(line) = std::str::from_utf8(&self.buf) else {
+            return;
+        };
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("data:") else {
+            return;
+        };
+        let payload = rest.trim();
+        if payload.is_empty() || payload == "[DONE]" || !payload.contains("\"usage\"") {
+            return;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(payload) {
+            if let Some(u) = v.get("usage") {
+                self.prompt_tokens = u
+                    .get("prompt_tokens")
+                    .and_then(|x| x.as_u64())
+                    .or(self.prompt_tokens);
+                self.completion_tokens = u
+                    .get("completion_tokens")
+                    .and_then(|x| x.as_u64())
+                    .or(self.completion_tokens);
+            }
+        }
+    }
+}
+
 /// `GET /v1/models` — returns per-client curated + metadata-enriched model catalog.
 pub async fn handle_list_models(
     State(state): State<Arc<AppState>>,
@@ -220,22 +302,30 @@ pub async fn handle_list_models(
         Err(r) => return r,
     };
 
-    let backends = state.db.list_backends();
-    let backend_map: std::collections::HashMap<String, String> = backends
+    let snap = state.db.snapshot();
+    let enabled_backends: HashMap<&str, &str> = snap
+        .backends
         .iter()
-        .map(|b| (b.id.clone(), b.name.clone()))
+        .filter(|b| b.enabled)
+        .map(|b| (b.id.as_str(), b.name.as_str()))
         .collect();
-    let discovered = state.db.list_discovered_models();
-    let aliases = state.db.list_model_aliases();
-    let exposures = state.db.list_client_exposures(Some(&client.id));
 
     let mut data: Vec<Value> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
-    // 1. Explicit client exposures (carry per-client metadata enrichment)
-    for ex in exposures.iter().filter(|e| e.enabled) {
-        let alias = aliases.iter().find(|a| a.alias_name == ex.model_name);
-        let disc = discovered.iter().find(|d| {
+    for ex in snap
+        .exposures
+        .iter()
+        .filter(|e| e.enabled && e.client_id == client.id)
+    {
+        let alias = snap
+            .model_aliases
+            .iter()
+            .find(|a| a.enabled && a.alias_name == ex.model_name);
+        let disc = snap.discovered_models.iter().find(|d| {
+            if !enabled_backends.contains_key(d.backend_id.as_str()) {
+                return false;
+            }
             if let (Some(bid), Some(um)) = (&ex.backend_id, &ex.upstream_model) {
                 d.backend_id == *bid && d.upstream_id == *um
             } else if let Some(a) = alias {
@@ -255,8 +345,7 @@ pub async fn handle_list_models(
             .or_else(|| disc.map(|d| d.modality.as_str()))
             .unwrap_or("text");
         let owner = disc
-            .and_then(|d| backend_map.get(&d.backend_id))
-            .map(|s| s.as_str())
+            .and_then(|d| enabled_backends.get(d.backend_id.as_str()).copied())
             .unwrap_or("uem");
 
         data.push(build_enriched_model_json(
@@ -272,19 +361,23 @@ pub async fn handle_list_models(
         seen.insert(ex.model_name.clone());
     }
 
-    // 2. If allow_all_models, append enabled global aliases + discovered passthrough models
     if client.allow_all_models {
-        for a in aliases.iter().filter(|a| a.enabled) {
+        for a in snap
+            .model_aliases
+            .iter()
+            .filter(|a| a.enabled && enabled_backends.contains_key(a.backend_id.as_str()))
+        {
             if seen.contains(&a.alias_name) {
                 continue;
             }
-            let disc = discovered
+            let disc = snap
+                .discovered_models
                 .iter()
                 .find(|d| d.backend_id == a.backend_id && d.upstream_id == a.upstream_model);
             let ctx = a.context_override.or_else(|| disc.and_then(|d| d.context_length));
-            let owner = backend_map
-                .get(&a.backend_id)
-                .map(|s| s.as_str())
+            let owner = enabled_backends
+                .get(a.backend_id.as_str())
+                .copied()
                 .unwrap_or("uem");
             data.push(build_enriched_model_json(
                 &a.alias_name,
@@ -309,13 +402,17 @@ pub async fn handle_list_models(
             "tool_choice".to_string(),
         ];
 
-        for d in &discovered {
+        for d in snap
+            .discovered_models
+            .iter()
+            .filter(|d| enabled_backends.contains_key(d.backend_id.as_str()))
+        {
             if seen.contains(&d.upstream_id) {
                 continue;
             }
-            let owner = backend_map
-                .get(&d.backend_id)
-                .map(|s| s.as_str())
+            let owner = enabled_backends
+                .get(d.backend_id.as_str())
+                .copied()
                 .unwrap_or("uem");
             let (in_m, out_m) = match d.modality.as_str() {
                 "image" => (vec!["text".into(), "image".into()], vec!["image".into()]),
@@ -341,22 +438,73 @@ pub async fn handle_list_models(
     Json(json!({ "object": "list", "data": data })).into_response()
 }
 
-/// `GET /v1/audio/voices` and `GET /v1/voices` — unified downstream voice schema.
+/// `GET /v1/audio/voices` and `GET /v1/voices` — unified downstream voice schema scoped to enabled backends & client access.
 pub async fn handle_list_voices(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(r) = resolve_client(&state, &headers) {
-        return r;
-    }
+    let client = match resolve_client(&state, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
 
-    let backends = state.db.list_backends();
-    let discovered = state.db.list_discovered_voices();
-    let aliases = state.db.list_voice_aliases();
+    let snap = state.db.snapshot();
+    let enabled_tts_ids: HashSet<&str> = snap
+        .backends
+        .iter()
+        .filter(|b| b.enabled && b.kind == "tts")
+        .map(|b| b.id.as_str())
+        .collect();
+
+    // If client restricts models, collect the backend IDs of its exposed TTS models
+    let allowed_backend_ids: Option<HashSet<&str>> = if client.allow_all_models {
+        None
+    } else {
+        let mut set = HashSet::new();
+        for ex in snap
+            .exposures
+            .iter()
+            .filter(|e| e.enabled && e.client_id == client.id)
+        {
+            if let Some(ref bid) = ex.backend_id {
+                if enabled_tts_ids.contains(bid.as_str()) {
+                    set.insert(bid.as_str());
+                }
+            } else if let Some(a) = snap
+                .model_aliases
+                .iter()
+                .find(|a| a.enabled && a.alias_name == ex.model_name)
+            {
+                if enabled_tts_ids.contains(a.backend_id.as_str()) {
+                    set.insert(a.backend_id.as_str());
+                }
+            } else if let Some(d) = snap
+                .discovered_models
+                .iter()
+                .find(|d| d.upstream_id == ex.model_name && enabled_tts_ids.contains(d.backend_id.as_str()))
+            {
+                set.insert(d.backend_id.as_str());
+            }
+        }
+        Some(set)
+    };
+
+    let backend_allowed = |bid: &str| {
+        enabled_tts_ids.contains(bid)
+            && allowed_backend_ids
+                .as_ref()
+                .map(|s| s.contains(bid))
+                .unwrap_or(true)
+    };
+
     let mut voices: Vec<Value> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
-    for va in aliases.iter().filter(|v| v.enabled) {
+    for va in snap
+        .voice_aliases
+        .iter()
+        .filter(|v| v.enabled && backend_allowed(&v.backend_id))
+    {
         voices.push(json!({
             "id": va.alias_name,
             "name": va.alias_name,
@@ -368,7 +516,7 @@ pub async fn handle_list_voices(
         seen.insert(va.alias_name.clone());
     }
 
-    for b in backends.iter().filter(|b| b.enabled && b.kind == "tts") {
+    for b in snap.backends.iter().filter(|b| backend_allowed(&b.id)) {
         for v in &b.manual_voices {
             if seen.insert(v.clone()) {
                 voices.push(json!({
@@ -381,7 +529,11 @@ pub async fn handle_list_voices(
         }
     }
 
-    for dv in &discovered {
+    for dv in snap
+        .discovered_voices
+        .iter()
+        .filter(|dv| backend_allowed(&dv.backend_id))
+    {
         if seen.insert(dv.upstream_voice.clone()) {
             voices.push(json!({
                 "id": dv.upstream_voice,
@@ -395,8 +547,22 @@ pub async fn handle_list_voices(
     Json(json!({ "object": "list", "voices": voices, "data": voices })).into_response()
 }
 
-/// Unified JSON inference handler for `/v1/chat/completions`, `/v1/completions`,
-/// `/v1/embeddings`, `/v1/audio/speech`, `/v1/images/generations`, `/v1/videos/generations`.
+fn copy_safe_upstream_headers(src: &reqwest::header::HeaderMap, dst: &mut HeaderMap) {
+    for name in [
+        header::CONTENT_TYPE,
+        header::CACHE_CONTROL,
+        header::CONTENT_DISPOSITION,
+        header::CONTENT_LENGTH,
+    ] {
+        if let Some(v) = src.get(&name) {
+            if let Ok(hv) = HeaderValue::from_bytes(v.as_bytes()) {
+                dst.insert(name, hv);
+            }
+        }
+    }
+}
+
+/// Unified JSON inference handler for text, embeddings, TTS, images, and videos.
 pub async fn proxy_json_endpoint(
     state: Arc<AppState>,
     headers: HeaderMap,
@@ -431,13 +597,15 @@ pub async fn proxy_json_endpoint(
         .unwrap_or(false);
 
     let capture_enabled =
-        client.capture_bodies || state.db.get_dynamic_settings().global_capture_bodies;
+        client.capture_bodies || state.db.snapshot().settings.global_capture_bodies;
     let raw_req_str = if capture_enabled {
-        serde_json::to_string(&payload).unwrap_or_default()
+        truncate_str(&serde_json::to_string(&payload).unwrap_or_default(), MAX_CAPTURE_BYTES)
     } else {
         String::new()
     };
 
+    // Always pass payload_preview into RouteRequestContext so future decision-model routers
+    // work even when body capture is disabled.
     let rctx = RouteRequestContext {
         request_id: req_id.clone(),
         client_id: client.id.clone(),
@@ -445,11 +613,7 @@ pub async fn proxy_json_endpoint(
         endpoint: endpoint_path.to_string(),
         requested_model: requested_model.clone(),
         requested_voice: requested_voice.clone(),
-        payload_preview: if capture_enabled {
-            Some(payload.clone())
-        } else {
-            None
-        },
+        payload_preview: Some(payload.clone()),
     };
 
     let decision = match state.router.resolve(&rctx).await {
@@ -460,7 +624,6 @@ pub async fn proxy_json_endpoint(
         Err(RouteError::Internal(m)) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, &m),
     };
 
-    // Apply interceptor seam (future decision-model safety shim)
     match state
         .interceptor
         .pre_forward(&rctx, &decision, Some(&payload))
@@ -474,8 +637,6 @@ pub async fn proxy_json_endpoint(
         }
     }
 
-    // Rewrite model, voice, and apply client/alias default param overrides (caller still wins if explicit?
-    // overrides apply when key is absent OR prefixed with `!` to force-override)
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("model".into(), json!(decision.upstream_model));
         if let Some(ref uv) = decision.upstream_voice {
@@ -493,7 +654,7 @@ pub async fn proxy_json_endpoint(
     }
 
     let rewritten_req_str = if capture_enabled {
-        serde_json::to_string(&payload).unwrap_or_default()
+        truncate_str(&serde_json::to_string(&payload).unwrap_or_default(), MAX_CAPTURE_BYTES)
     } else {
         String::new()
     };
@@ -544,8 +705,8 @@ pub async fn proxy_json_endpoint(
 
     let status_u16 = upstream_resp.status().as_u16();
     let status = StatusCode::from_u16(status_u16).unwrap_or(StatusCode::BAD_GATEWAY);
-    let content_type = upstream_resp
-        .headers()
+    let upstream_headers = upstream_resp.headers().clone();
+    let content_type = upstream_headers
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/json")
@@ -556,7 +717,6 @@ pub async fn proxy_json_endpoint(
         || content_type.starts_with("video/")
         || content_type == "application/octet-stream";
 
-    // Zero-buffered streaming pass-through (SSE or audio stream)
     if is_stream || content_type.contains("text/event-stream") || is_binary {
         let mut upstream_stream = upstream_resp.bytes_stream();
         let state_bg = state.clone();
@@ -568,9 +728,7 @@ pub async fn proxy_json_endpoint(
             let mut ttft_ms: Option<u64> = None;
             let mut captured_resp = Vec::<u8>::new();
             let mut total_bytes: usize = 0;
-            let mut prompt_tokens: Option<u64> = None;
-            let mut completion_tokens: Option<u64> = None;
-            const MAX_CAPTURE_BYTES: usize = 512 * 1024;
+            let mut sse_parser = SseUsageParser::default();
 
             while let Some(chunk_res) = upstream_stream.next().await {
                 match chunk_res {
@@ -580,21 +738,7 @@ pub async fn proxy_json_endpoint(
                         }
                         total_bytes += chunk.len();
                         if !is_binary {
-                            // Lightweight scan for usage tokens in SSE chunks
-                            if let Ok(s) = std::str::from_utf8(&chunk) {
-                                if s.contains("\"usage\"") {
-                                    for line in s.lines() {
-                                        if let Some(j) = line.strip_prefix("data: ") {
-                                            if let Ok(v) = serde_json::from_str::<Value>(j) {
-                                                if let Some(u) = v.get("usage") {
-                                                    prompt_tokens = u.get("prompt_tokens").and_then(|x| x.as_u64()).or(prompt_tokens);
-                                                    completion_tokens = u.get("completion_tokens").and_then(|x| x.as_u64()).or(completion_tokens);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                            sse_parser.feed(&chunk);
                             if capture_enabled && captured_resp.len() < MAX_CAPTURE_BYTES {
                                 let take = (MAX_CAPTURE_BYTES - captured_resp.len()).min(chunk.len());
                                 captured_resp.extend_from_slice(&chunk[..take]);
@@ -605,11 +749,14 @@ pub async fn proxy_json_endpoint(
                         }
                     }
                     Err(e) => {
-                        let _ = tx.send(Err(std::io::Error::new(std::io::ErrorKind::Other, e))).await;
+                        let _ = tx
+                            .send(Err(std::io::Error::new(std::io::ErrorKind::Other, e)))
+                            .await;
                         break;
                     }
                 }
             }
+            sse_parser.finish();
 
             let total_ms = start.elapsed().as_millis() as u64;
             let resp_text = if capture_enabled {
@@ -628,7 +775,11 @@ pub async fn proxy_json_endpoint(
                     &rctx,
                     &decision,
                     status_u16,
-                    if capture_enabled { Some(&resp_text) } else { None },
+                    if !resp_text.is_empty() {
+                        Some(&resp_text)
+                    } else {
+                        None
+                    },
                 )
                 .await;
 
@@ -667,8 +818,8 @@ pub async fn proxy_json_endpoint(
                     status: status_u16,
                     ttft_ms,
                     total_ms,
-                    prompt_tokens,
-                    completion_tokens,
+                    prompt_tokens: sse_parser.prompt_tokens,
+                    completion_tokens: sse_parser.completion_tokens,
                     error: if status_u16 >= 400 {
                         Some(format!("HTTP {status_u16}"))
                     } else {
@@ -683,16 +834,34 @@ pub async fn proxy_json_endpoint(
         let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
         let mut resp = Response::new(Body::from_stream(stream));
         *resp.status_mut() = status;
-        if let Ok(hv) = HeaderValue::from_str(&content_type) {
-            resp.headers_mut().insert(axum::http::header::CONTENT_TYPE, hv);
-        }
+        copy_safe_upstream_headers(&upstream_headers, resp.headers_mut());
         return resp;
     }
 
-    // Non-streaming JSON response
-    let bytes = upstream_resp.bytes().await.unwrap_or_default();
+    // Non-streaming JSON response (fail with 502 on read error instead of empty 200 OK)
+    let bytes = match upstream_resp.bytes().await {
+        Ok(b) => b,
+        Err(e) => return json_err(StatusCode::BAD_GATEWAY, &format!("upstream read error: {e}")),
+    };
     let total_ms = start.elapsed().as_millis() as u64;
     let resp_str = String::from_utf8_lossy(&bytes).to_string();
+
+    // Record video job ownership on POST /v1/videos/generations
+    if endpoint_path == "/v1/videos/generations" && status_u16 < 400 {
+        if let Ok(v) = serde_json::from_str::<Value>(&resp_str) {
+            if let Some(jid) = v
+                .get("id")
+                .or_else(|| v.get("job_id"))
+                .and_then(|x| x.as_str())
+            {
+                if is_valid_job_id(jid) {
+                    state
+                        .telemetry
+                        .record_video_job(jid, &decision.backend_id, &client.id);
+                }
+            }
+        }
+    }
 
     let (prompt_tokens, completion_tokens) = serde_json::from_str::<Value>(&resp_str)
         .ok()
@@ -706,14 +875,10 @@ pub async fn proxy_json_endpoint(
         })
         .unwrap_or((None, None));
 
+    let resp_capped = truncate_str(&resp_str, MAX_CAPTURE_BYTES);
     state
         .interceptor
-        .post_response(
-            &rctx,
-            &decision,
-            status_u16,
-            if capture_enabled { Some(&resp_str) } else { None },
-        )
+        .post_response(&rctx, &decision, status_u16, Some(&resp_capped))
         .await;
 
     let body_cap = if capture_enabled {
@@ -726,7 +891,7 @@ pub async fn proxy_json_endpoint(
             upstream_model: decision.upstream_model.clone(),
             raw_request: raw_req_str,
             rewritten_request: rewritten_req_str,
-            raw_response: resp_str,
+            raw_response: resp_capped,
             status: status_u16,
             ttft_ms: Some(total_ms),
             total_ms,
@@ -765,9 +930,7 @@ pub async fn proxy_json_endpoint(
 
     let mut resp = Response::new(Body::from(bytes));
     *resp.status_mut() = status;
-    if let Ok(hv) = HeaderValue::from_str(&content_type) {
-        resp.headers_mut().insert(axum::http::header::CONTENT_TYPE, hv);
-    }
+    copy_safe_upstream_headers(&upstream_headers, resp.headers_mut());
     resp
 }
 
@@ -790,18 +953,36 @@ pub async fn proxy_multipart_endpoint(
     let mut fields: Vec<(String, Option<String>, Option<String>, Vec<u8>)> = Vec::new();
     let mut requested_model = String::new();
 
-    while let Ok(Some(field)) = multipart.next_field().await {
-        let name = field.name().unwrap_or("").to_string();
-        let file_name = field.file_name().map(|s| s.to_string());
-        let ct = field.content_type().map(|s| s.to_string());
-        let data = match field.bytes().await {
-            Ok(b) => b.to_vec(),
-            Err(e) => return json_err(StatusCode::BAD_REQUEST, &format!("multipart read error: {e}")),
-        };
-        if name == "model" {
-            requested_model = String::from_utf8_lossy(&data).trim().to_string();
+    loop {
+        match multipart.next_field().await {
+            Ok(Some(field)) => {
+                let name = field.name().unwrap_or("").to_string();
+                let file_name = field.file_name().map(|s| s.to_string());
+                let ct = field.content_type().map(|s| s.to_string());
+                let data = match field.bytes().await {
+                    Ok(b) => b.to_vec(),
+                    Err(e) => {
+                        return json_err(
+                            StatusCode::BAD_REQUEST,
+                            &format!("multipart read error: {e}"),
+                        );
+                    }
+                };
+                if name == "model" {
+                    requested_model = String::from_utf8_lossy(&data).trim().to_string();
+                }
+                fields.push((name, file_name, ct, data));
+            }
+            Ok(None) => break,
+            Err(e) => {
+                let status = if e.to_string().to_lowercase().contains("length limit") {
+                    StatusCode::PAYLOAD_TOO_LARGE
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                return json_err(status, &format!("multipart parse error: {e}"));
+            }
         }
-        fields.push((name, file_name, ct, data));
     }
 
     if requested_model.is_empty() {
@@ -815,7 +996,7 @@ pub async fn proxy_multipart_endpoint(
         endpoint: endpoint_path.to_string(),
         requested_model: requested_model.clone(),
         requested_voice: None,
-        payload_preview: None,
+        payload_preview: Some(json!({ "model": requested_model, "multipart_fields": fields.len() })),
     };
 
     let decision = match state.router.resolve(&rctx).await {
@@ -826,20 +1007,39 @@ pub async fn proxy_multipart_endpoint(
         Err(RouteError::Internal(m)) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, &m),
     };
 
+    if let InterceptAction::Block { status, reason } = state
+        .interceptor
+        .pre_forward(&rctx, &decision, rctx.payload_preview.as_ref())
+        .await
+    {
+        let st = StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN);
+        return json_err(st, &reason);
+    }
+
     let mut form = reqwest::multipart::Form::new();
     let mut summary_parts = Vec::new();
+    let mut present_keys: HashSet<String> = HashSet::new();
+
     for (name, file_name, ct, data) in fields {
+        present_keys.insert(name.clone());
+        let is_binary_part = file_name.is_some()
+            || matches!(name.as_str(), "file" | "image" | "mask")
+            || ct
+                .as_deref()
+                .map(|m| !m.starts_with("text/") && m != "application/json")
+                .unwrap_or(false);
+
         if name == "model" {
             form = form.text("model", decision.upstream_model.clone());
             summary_parts.push(format!("model={}->{}", requested_model, decision.upstream_model));
-        } else if let Some(fname) = file_name {
+        } else if is_binary_part {
             let len = data.len();
+            let fname = file_name.unwrap_or_else(|| format!("{name}.bin"));
             let mut part = reqwest::multipart::Part::bytes(data).file_name(fname.clone());
             if let Some(ref mime) = ct {
-                if let Ok(p) = part.mime_str(mime) {
-                    part = p;
-                } else {
-                    return json_err(StatusCode::BAD_REQUEST, "invalid part mime type");
+                match part.mime_str(mime) {
+                    Ok(p) => part = p,
+                    Err(_) => return json_err(StatusCode::BAD_REQUEST, "invalid part mime type"),
                 }
             }
             form = form.part(name.clone(), part);
@@ -848,6 +1048,20 @@ pub async fn proxy_multipart_endpoint(
             let txt = String::from_utf8_lossy(&data).to_string();
             summary_parts.push(format!("{name}={txt}"));
             form = form.text(name, txt);
+        }
+    }
+
+    // Apply scalar default param overrides to multipart forms when not already set
+    if let Some(ov) = decision.param_overrides.as_object() {
+        for (k, v) in ov {
+            let key = k.strip_prefix('!').unwrap_or(k.as_str());
+            if !present_keys.contains(key) {
+                let s = match v {
+                    Value::String(st) => st.clone(),
+                    other => other.to_string(),
+                };
+                form = form.text(key.to_string(), s);
+            }
         }
     }
 
@@ -870,23 +1084,33 @@ pub async fn proxy_multipart_endpoint(
 
     let status_u16 = resp.status().as_u16();
     let status = StatusCode::from_u16(status_u16).unwrap_or(StatusCode::BAD_GATEWAY);
-    let content_type = resp
-        .headers()
+    let upstream_headers = resp.headers().clone();
+    let content_type = upstream_headers
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/json")
         .to_string();
-    let bytes = resp.bytes().await.unwrap_or_default();
+    let bytes = match resp.bytes().await {
+        Ok(b) => b,
+        Err(e) => return json_err(StatusCode::BAD_GATEWAY, &format!("upstream read error: {e}")),
+    };
     let total_ms = start.elapsed().as_millis() as u64;
 
+    let resp_preview = if content_type.starts_with("image/") || content_type.starts_with("audio/") {
+        format!("<binary {content_type}, {} bytes>", bytes.len())
+    } else {
+        truncate_str(&String::from_utf8_lossy(&bytes), MAX_CAPTURE_BYTES)
+    };
+
+    state
+        .interceptor
+        .post_response(&rctx, &decision, status_u16, Some(&resp_preview))
+        .await;
+
     let capture_enabled =
-        client.capture_bodies || state.db.get_dynamic_settings().global_capture_bodies;
+        client.capture_bodies || state.db.snapshot().settings.global_capture_bodies;
     let body_cap = if capture_enabled {
-        let resp_preview = if content_type.starts_with("image/") || content_type.starts_with("audio/") {
-            format!("<binary {content_type}, {} bytes>", bytes.len())
-        } else {
-            String::from_utf8_lossy(&bytes).to_string()
-        };
+        let req_sum = truncate_str(&summary_parts.join(", "), MAX_CAPTURE_BYTES);
         Some(BodyCapture {
             request_id: req_id.clone(),
             ts: ts.clone(),
@@ -894,8 +1118,8 @@ pub async fn proxy_multipart_endpoint(
             endpoint: endpoint_path.to_string(),
             requested_model: requested_model.clone(),
             upstream_model: decision.upstream_model.clone(),
-            raw_request: summary_parts.join(", "),
-            rewritten_request: summary_parts.join(", "),
+            raw_request: req_sum.clone(),
+            rewritten_request: req_sum,
             raw_response: resp_preview,
             status: status_u16,
             ttft_ms: Some(total_ms),
@@ -935,13 +1159,10 @@ pub async fn proxy_multipart_endpoint(
 
     let mut out = Response::new(Body::from(bytes));
     *out.status_mut() = status;
-    if let Ok(hv) = HeaderValue::from_str(&content_type) {
-        out.headers_mut().insert(axum::http::header::CONTENT_TYPE, hv);
-    }
+    copy_safe_upstream_headers(&upstream_headers, out.headers_mut());
     out
 }
 
-// Route handlers wired in main.rs
 pub async fn handle_chat_completions(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1006,44 +1227,85 @@ pub async fn handle_videos_generations(
     proxy_json_endpoint(state, headers, "/v1/videos/generations", payload).await
 }
 
-/// `GET /v1/videos/generations/{id}` — polls the configured video backend for async job status.
+/// `GET /v1/videos/generations/{id}` — validates job_id and enforces job ownership.
 pub async fn handle_videos_status(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(job_id): Path<String>,
 ) -> Response {
-    if let Err(r) = resolve_client(&state, &headers) {
-        return r;
+    let client = match resolve_client(&state, &headers) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if !is_valid_job_id(&job_id) {
+        return json_err(StatusCode::BAD_REQUEST, "invalid video job id");
     }
-    // Query enabled video backends until one returns 200
-    let video_backends: Vec<_> = state
-        .db
-        .list_backends()
-        .into_iter()
-        .filter(|b| b.enabled && b.kind == "video")
-        .collect();
-    if video_backends.is_empty() {
-        return json_err(StatusCode::NOT_FOUND, "no enabled video backend configured");
+
+    let snap = state.db.snapshot();
+    // Prefer tracked (job_id -> backend_id, client_id) ownership record
+    let target_backend = if let Some((bid, owner_cid)) = state.telemetry.lookup_video_job(&job_id) {
+        if owner_cid != client.id {
+            return json_err(StatusCode::FORBIDDEN, "video job belongs to another client");
+        }
+        snap.backends
+            .iter()
+            .find(|b| b.enabled && b.id == bid)
+            .cloned()
+    } else {
+        None
+    };
+
+    let Some(b) = target_backend else {
+        return json_err(StatusCode::NOT_FOUND, &format!("video job '{job_id}' not found"));
+    };
+
+    let url = format!(
+        "{}/v1/videos/generations/{job_id}",
+        b.base_url.trim_end_matches('/')
+    );
+    let mut req = state.http.get(&url);
+    if let Some(ref k) = b.api_key {
+        if !k.is_empty() {
+            req = req.bearer_auth(k);
+        }
     }
-    for b in video_backends {
-        let url = format!("{}/v1/videos/generations/{job_id}", b.base_url.trim_end_matches('/'));
-        let mut req = state.http.get(&url);
-        if let Some(ref k) = b.api_key {
-            if !k.is_empty() {
-                req = req.bearer_auth(k);
+    match req.send().await {
+        Ok(resp) => {
+            let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let hdrs = resp.headers().clone();
+            match resp.bytes().await {
+                Ok(bytes) => {
+                    let mut out = Response::new(Body::from(bytes));
+                    *out.status_mut() = status;
+                    copy_safe_upstream_headers(&hdrs, out.headers_mut());
+                    out
+                }
+                Err(e) => json_err(StatusCode::BAD_GATEWAY, &format!("upstream read error: {e}")),
             }
         }
-        if let Ok(resp) = req.send().await {
-            if resp.status().is_success() {
-                let bytes = resp.bytes().await.unwrap_or_default();
-                let mut out = Response::new(Body::from(bytes));
-                out.headers_mut().insert(
-                    axum::http::header::CONTENT_TYPE,
-                    HeaderValue::from_static("application/json"),
-                );
-                return out;
-            }
-        }
+        Err(e) => json_err(StatusCode::BAD_GATEWAY, &format!("upstream error: {e}")),
     }
-    json_err(StatusCode::NOT_FOUND, &format!("video job '{job_id}' not found"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sse_usage_parser_handles_split_chunks_and_no_space() {
+        let mut p = SseUsageParser::default();
+        p.feed(b"data:{\"choices\":[],\"usa");
+        p.feed(b"ge\":{\"prompt_tokens\":321,\"completion_tokens\":99}}\n");
+        p.finish();
+        assert_eq!(p.prompt_tokens, Some(321));
+        assert_eq!(p.completion_tokens, Some(99));
+    }
+
+    #[test]
+    fn job_id_validation_rejects_traversal() {
+        assert!(is_valid_job_id("vid_1234-abc.5"));
+        assert!(!is_valid_job_id("../admin/status"));
+        assert!(!is_valid_job_id("abc?foo=1"));
+        assert!(!is_valid_job_id(""));
+    }
 }

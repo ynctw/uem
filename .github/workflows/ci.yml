@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --locked || cargo test
+      - run: cargo test --locked
 
   docker-build:
     runs-on: ubuntu-latest
