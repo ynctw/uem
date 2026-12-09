@@ -118,11 +118,19 @@ impl LoginRateLimit {
     }
 }
 
-/// Best-known source address for a request. A deployment behind a reverse proxy
-/// sets `X-Forwarded-For`. The gateway trusts the first entry. Without a proxy,
-/// the socket address is used. `peer` is `None` when the server was not started
-/// with connect info.
+/// Best-known source address for a request. Uses the real socket peer IP by default so
+/// unauthenticated callers cannot bypass `LoginRateLimit` by spoofing `X-Forwarded-For`.
+/// Forwarding headers are honored only when `UEM_TRUST_PROXY_HEADERS=1` (or `true`) is set,
+/// or when `peer` is `None` (e.g., in-process tests without connect info).
 fn client_addr(peer: Option<SocketAddr>, headers: &HeaderMap) -> String {
+    let trust_proxy = std::env::var("UEM_TRUST_PROXY_HEADERS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if !trust_proxy {
+        if let Some(addr) = peer {
+            return addr.ip().to_string();
+        }
+    }
     if let Some(first) = headers
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok())
@@ -1146,5 +1154,13 @@ mod tests {
             poll_interval_seconds: 30,
         })
         .is_ok());
+    }
+
+    #[test]
+    fn client_addr_ignores_spoofed_xff_when_peer_known() {
+        let peer: SocketAddr = "192.168.1.50:54321".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_static("1.2.3.4"));
+        assert_eq!(client_addr(Some(peer), &headers), "192.168.1.50");
     }
 }

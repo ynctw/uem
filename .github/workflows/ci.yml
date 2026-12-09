@@ -45,7 +45,7 @@ jobs:
           test -n "$TOKEN"
 
           # Authenticated status, models, and flush must succeed
-          curl -fsS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8090/api/admin/status | grep -q '"version":"0.1.4"'
+          curl -fsS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8090/api/admin/status | grep -q '"version":"0.1.6"'
           curl -fsS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8090/v1/models | grep -q '"object":"list"'
           curl -fsS -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8090/api/admin/flush | grep -q '"flushed_at"'
 

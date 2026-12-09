@@ -234,8 +234,8 @@ pub async fn poll_backend(
         tracing::debug!("discovery pass already running; skipped this backend poll");
         return false;
     };
-    let previous_models = db.list_discovered_models();
-    let changed = poll_backend_inner(client, db, telemetry, backend, &previous_models).await;
+    let snap = db.snapshot();
+    let changed = poll_backend_inner(client, db, telemetry, backend, &snap.discovered_models).await;
     let db_c = db.clone();
     let _ = tokio::task::spawn_blocking(move || db_c.reload_snapshot()).await;
     changed
@@ -474,9 +474,11 @@ mod tests {
 
         let rows: Vec<_> = env
             .db
-            .list_discovered_models()
-            .into_iter()
+            .snapshot()
+            .discovered_models
+            .iter()
             .filter(|m| m.upstream_id == "alpha")
+            .cloned()
             .collect();
         assert_eq!(rows.len(), 1, "one stored row per upstream id");
     }

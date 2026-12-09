@@ -480,6 +480,7 @@ impl TelemetryStore {
             m.series.retain(|k, s| {
                 live_backend_names.contains(&k.1) || s.last_seen.elapsed() < METRIC_IDLE_RETENTION
             });
+            m.model_labels = m.series.keys().map(|k| k.2.clone()).collect();
         }
     }
 
@@ -826,6 +827,8 @@ impl TelemetryStore {
         };
         let mut out = String::with_capacity(4096);
 
+        out.push_str("# HELP uem_requests_total Total inference requests handled by UEM\n");
+        out.push_str("# TYPE uem_requests_total counter\n");
         let mut prompt_tot: HashMap<(&str, &str, &str), u64> = HashMap::new();
         let mut completion_tot: HashMap<(&str, &str, &str), u64> = HashMap::new();
         let mut dur_sum_tot: HashMap<(&str, &str, &str), u64> = HashMap::new();
@@ -886,8 +889,8 @@ impl TelemetryStore {
 
         out.push_str("# HELP uem_ttft_ms_sum Sum of TTFT in ms (streaming responses only)\n");
         out.push_str("# TYPE uem_ttft_ms_sum counter\n");
-        for ((client, backend, model), val) in &ttft_sum_tot {
-            if *val == 0 {
+        for (k @ (client, backend, model), val) in &ttft_sum_tot {
+            if ttft_n_tot.get(k).copied().unwrap_or(0) == 0 {
                 continue;
             }
             out.push_str(&format!(
@@ -974,15 +977,19 @@ static LAST_WRITE_ERROR_SEC: AtomicI64 = AtomicI64::new(0);
 fn note_write_failure(counter: &AtomicU64, what: &str, err: &str) {
     counter.fetch_add(1, Ordering::Relaxed);
     let now = Utc::now().timestamp();
-    let last = LAST_WRITE_ERROR_SEC.swap(now, Ordering::Relaxed);
-    if now.saturating_sub(last) >= 60 {
+    let last = LAST_WRITE_ERROR_SEC.load(Ordering::Relaxed);
+    if now.saturating_sub(last) >= 60
+        && LAST_WRITE_ERROR_SEC
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
         tracing::error!("{what} failed: {err}");
     }
 }
 
 /// Deletes every captured body with `id <= cutoff`, marks those request rows body-less, and
-/// subtracts the freed bytes from the running byte budget.
-fn free_bodies_upto(conn: &Connection, cutoff: i64, body_bytes: &AtomicI64) -> Result<(), String> {
+/// returns the freed byte count so the caller can update `body_bytes` after `tx.commit()`.
+fn free_bodies_upto(conn: &Connection, cutoff: i64) -> Result<i64, String> {
     let freed = conn
         .query_row(
             "SELECT IFNULL(SUM(bytes), 0) FROM body_captures WHERE id <= ?1",
@@ -1001,20 +1008,16 @@ fn free_bodies_upto(conn: &Connection, cutoff: i64, body_bytes: &AtomicI64) -> R
     if let Err(e) = conn.execute("DELETE FROM body_captures WHERE id <= ?1", params![cutoff]) {
         return Err(format!("delete evicted bodies: {e}"));
     }
-    if freed > 0 {
-        body_bytes.fetch_sub(freed, Ordering::Relaxed);
-    }
-    Ok(())
+    Ok(freed.max(0))
 }
 
 /// Deletes the smallest prefix of the oldest captured bodies that brings the byte budget back into
-/// range. At most 256 rows are inspected per call. Returns `false` when nothing is left to delete.
+/// range. At most 256 rows are inspected per call. Returns `Ok(None)` when nothing is left to delete.
 fn evict_oldest_bodies(
     conn: &Connection,
-    body_bytes: &AtomicI64,
+    held: i64,
     max_body_bytes: i64,
-) -> Result<bool, String> {
-    let held = body_bytes.load(Ordering::Relaxed);
+) -> Result<Option<i64>, String> {
     let rows: Vec<(i64, i64)> = {
         let mut stmt = match conn.prepare("SELECT id, bytes FROM body_captures ORDER BY id ASC LIMIT 256")
         {
@@ -1038,10 +1041,10 @@ fn evict_oldest_bodies(
         }
     }
     if cutoff <= 0 {
-        return Ok(false);
+        return Ok(None);
     }
-    free_bodies_upto(conn, cutoff, body_bytes)?;
-    Ok(true)
+    let deleted = free_bodies_upto(conn, cutoff)?;
+    Ok(Some(deleted))
 }
 
 /// Writes one request row and its captured body, if any, in one transaction. Enforces both scratch
@@ -1087,6 +1090,7 @@ fn write_request_row(
     }
 
     let mut evicted = false;
+    let mut pending_delta: i64 = 0;
     if let Some(b) = body {
         let row_bytes = (b.raw_request.len() + b.rewritten_request.len() + b.raw_response.len())
             as i64;
@@ -1121,7 +1125,7 @@ fn write_request_row(
         ) {
             return Err(format!("insert body_captures: {e}"));
         }
-        body_bytes.fetch_add(row_bytes - prior, Ordering::Relaxed);
+        pending_delta += row_bytes - prior;
 
         // Count eviction: keep the newest `max_bodies` rows. Indexed O(log N) cutoff.
         if let Ok(cutoff_id) = tx.query_row(
@@ -1129,23 +1133,30 @@ fn write_request_row(
             params![max_bodies],
             |r| r.get::<_, i64>(0),
         ) {
-            free_bodies_upto(&tx, cutoff_id, body_bytes)?;
+            pending_delta -= free_bodies_upto(&tx, cutoff_id)?;
             evicted = true;
         }
         // Byte eviction: drop the oldest bodies until the byte budget holds. The round cap keeps
         // one write from blocking the writer thread for long after a restart at a high budget.
         let mut rounds = 0;
-        while body_bytes.load(Ordering::Relaxed) > max_body_bytes && rounds < 64 {
+        while body_bytes.load(Ordering::Relaxed) + pending_delta > max_body_bytes && rounds < 64 {
             rounds += 1;
-            if !evict_oldest_bodies(&tx, body_bytes, max_body_bytes)? {
-                break;
+            let held = body_bytes.load(Ordering::Relaxed) + pending_delta;
+            match evict_oldest_bodies(&tx, held, max_body_bytes)? {
+                Some(freed) => {
+                    pending_delta -= freed;
+                    evicted = true;
+                }
+                None => break,
             }
-            evicted = true;
         }
     }
 
     if let Err(e) = tx.commit() {
         return Err(format!("commit scratch write: {e}"));
+    }
+    if pending_delta != 0 {
+        body_bytes.fetch_add(pending_delta, Ordering::Relaxed);
     }
     if evicted {
         // Return freed pages to the operating system. Not valid inside a transaction.
@@ -1464,6 +1475,19 @@ mod tests {
             "rendered {lines} request series"
         );
         assert!(prom.contains("model=\"<other>\""), "overflow label missing");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Zero-ms TTFT must still emit `uem_ttft_ms_sum`, and `uem_requests_total` must carry HELP/TYPE.
+    #[test]
+    fn zero_ttft_emits_sum_and_requests_header_present() {
+        let (store, base) = temp_store("zero-ttft");
+        store.record_request(&entry_for("alpha", 200, Some(0)), None);
+        let prom = store.render_prometheus();
+        assert!(prom.contains("# HELP uem_requests_total "), "{prom}");
+        assert!(prom.contains("# TYPE uem_requests_total counter"), "{prom}");
+        assert!(prom.contains("uem_ttft_ms_count{"), "{prom}");
+        assert!(prom.contains("uem_ttft_ms_sum{"), "{prom}");
         let _ = std::fs::remove_dir_all(&base);
     }
 

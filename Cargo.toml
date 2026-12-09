@@ -1,6 +1,6 @@
 [package]
 name = "uem"
-version = "0.1.4"
+version = "0.1.6"
 edition = "2021"
 description = "Unified Endpoint Management (UEM) — High-performance Rust AI gateway for local LLM, audio, image, and video backends"
 license = "MIT"

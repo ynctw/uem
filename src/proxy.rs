@@ -598,7 +598,7 @@ where
             };
             match chunk_res {
                 Ok(chunk) => {
-                    if ttft_ms.is_none() && !chunk.is_empty() {
+                    if cfg.stream_flag && ttft_ms.is_none() && !chunk.is_empty() {
                         ttft_ms = Some(cfg.start.elapsed().as_millis() as u64);
                     }
                     total_bytes += chunk.len();

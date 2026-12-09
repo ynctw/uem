@@ -212,10 +212,6 @@ impl ConfigDb {
         }
     }
 
-    pub fn list_discovered_models(&self) -> Vec<DiscoveredModel> {
-        self.snapshot().discovered_models.clone()
-    }
-
     pub(super) fn read_discovered_voices_locked(
         conn: &Connection,
     ) -> Result<Vec<DiscoveredVoice>, String> {
