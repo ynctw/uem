@@ -27,6 +27,10 @@ In `client.default_params`, `alias.default_params`, and `exposure.param_override
 - `"temperature": 0.6` — **default-if-absent**: applied only if the client did not specify `temperature`.
 - `"!reasoning_effort": "high"` — **force-override**: always overwrites the client's value (works on both JSON inference endpoints and multipart endpoints like `/v1/audio/transcriptions` and `/v1/images/edits`).
 
+The server's catalogue defaults (supported parameters, modality lists) live in one module,
+`src/defaults.rs`. `GET /api/admin/status` publishes them under `defaults`, and the Web GUI reads
+them from there. Automation should read them from that endpoint instead of hardcoding a copy.
+
 ## Interceptor seam order
 
 - `TrafficInterceptor::pre_forward` runs after routing and after the model, voice, and parameter
@@ -34,12 +38,14 @@ In `client.default_params`, `alias.default_params`, and `exposure.param_override
 - The payload an interceptor returns is what UEM forwards. UEM applies no merge after it.
 - On multipart endpoints UEM has no whole-body value. Scalar keys an interceptor returns there
   apply as forced fields and beat every other source. `model` stays fixed to the routed value.
+- `post_response` runs when a forwarded response ends, on every proxied path. A video status poll
+  has no routing decision, so UEM builds the seam context from the job's stored backend row.
 
 ## Complete Admin REST API Endpoints
 
 | Method & Path | Purpose & Minimal JSON Body |
 |---|---|
-| `GET /api/admin/status` | Server version, storage paths, TLS flags, settings, OWU sync status, counts |
+| `GET /api/admin/status` | Server version, storage paths, TLS flags, settings, catalogue defaults, OWU sync status, counts |
 | `GET /api/admin/backends` | List backends, `discovered_models`, and `discovered_voices` |
 | `POST /api/admin/backends` | Upsert backend: `{"name","kind","base_url","api_key"?,"clear_api_key"?,"enabled"?,"manual_voices"?,"id"?}` |
 | `DELETE /api/admin/backends/{id}` | Delete backend |
@@ -121,8 +127,10 @@ uem ctl change-password --username admin --new-password "new-strong-password"
 - `request_logs` rows and the archived `requests-<day>.jsonl` lines carry `backend_id` (the backend
   UUID) and `backend_name`. Join on `backend_id`. `backend_name` is retained for human reading.
 - The Prometheus `backend` label is the backend **name**. Renaming a backend starts new series.
-- `uem_ttft_ms_sum` / `uem_ttft_ms_count` cover streaming responses only. A non-streaming response
-  records no TTFT, so image, video, and JSON generation latency stays out of those averages.
+- `uem_ttft_ms_sum` / `uem_ttft_ms_count` cover responses UEM streams: chat streams, multipart
+  responses (image results, transcription streams), and video status polls. A plain non-streaming
+  JSON response records no TTFT, so JSON generation and video creation latency stay out of those
+  averages.
 - Model labels are bounded. UEM keeps at most 512 distinct `model` label values and a hard cap of
   20 000 series. New model strings past the cap collapse into `model="<other>"`. Job ids never become
   model labels: `GET /v1/videos/generations/{id}` reports `model="<video_status>"`, and a request that
@@ -131,6 +139,9 @@ uem ctl change-password --username admin --new-password "new-strong-password"
   recorded with `status=400` and `backend_id="unrouted"`.
 - Flush is at-least-once. A crash between the JSONL append and the scratch mark can repeat a line in
   the next file. Consumers must dedupe on `request_id`.
+- The Inspector live stream publishes a request capture only after UEM stores it in scratch SQLite.
+  A dropped write never appears on the live feed. For a multipart call, `raw_request` holds the
+  incoming form and `rewritten_request` holds the forwarded form.
 
 ## Scratch budgets and write accounting
 
@@ -224,8 +235,8 @@ flags the operator typed on top. A rerun therefore never resets a flag the opera
   `413`.
 - On first boot UEM writes generated credentials to `UEM_BOOTSTRAP_SECRETS_FILE`
   (default `/data/bootstrap-credentials.txt`, mode `0600`). The log names only that path. Set
-  `UEM_BOOTSTRAP_LOG_SECRETS=1` to print the values as well; the compose example in this repository
-  sets it. The file lives in `/data`, so a volume backup keeps it. Delete it after you copy the
+  `UEM_BOOTSTRAP_LOG_SECRETS=1` to print the values as well; container logs persist, so prefer the
+  file. The file lives in `/data`, so a volume backup keeps it. Delete it after you copy the
   values.
 
 ## Discovery, snapshots, and single-flight passes
