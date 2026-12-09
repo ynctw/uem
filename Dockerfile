@@ -35,5 +35,8 @@ ENV UEM_LISTEN_ADDR=0.0.0.0:8090 \
 VOLUME ["/data", "/scratch", "/logs", "/archive"]
 EXPOSE 8090
 
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD ["/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8090"]
+
 ENTRYPOINT ["/usr/local/bin/uem"]
 CMD ["serve"]

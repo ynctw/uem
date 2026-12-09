@@ -30,10 +30,10 @@ services:
       # Login attempts accepted per source address and username in one 60-second window.
       UEM_LOGIN_RATE_PER_MIN: "10"
       # Generated admin password and admin API key are written to this file (mode 0600) on first
-      # boot. Delete the file after you save the values. This example also prints them to the log
-      # so `docker logs uem` still shows them; delete that line to keep the file as the only copy.
+      # boot. Delete the file after you save the values. Set UEM_BOOTSTRAP_LOG_SECRETS="1" only
+      # if you explicitly want them printed to container logs.
       UEM_BOOTSTRAP_SECRETS_FILE: "/data/bootstrap-credentials.txt"
-      UEM_BOOTSTRAP_LOG_SECRETS: "1"
+      # UEM_BOOTSTRAP_LOG_SECRETS: "1"
       UEM_ADMIN_USER: "admin"
       # UEM_ADMIN_PASSWORD: "change-me-strong-password"
       # Optional custom lab TLS (mount certs below):
@@ -43,7 +43,7 @@ services:
       # Prometheus scrape token. GET /metrics answers 404 when it is unset.
       # UEM_METRICS_TOKEN: "prometheus-secret"
     tmpfs:
-      - /scratch:size=1G,mode=1777
+      - /scratch:size=1G,mode=0700,uid=10001,gid=10001
     volumes:
       # Named volumes inherit UID 10001 (uem) ownership from the image automatically.
       # If you prefer host bind mounts (./data:/data, ./logs:/logs, ./archive:/archive),

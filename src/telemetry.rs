@@ -89,6 +89,8 @@ pub struct FlushReport {
     pub flushed_audits: usize,
     pub archived_files: usize,
     pub flushed_at: String,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// One Prometheus series, keyed by `(client, backend, model, endpoint, status)`. The families that
@@ -156,13 +158,15 @@ impl TelemetryStore {
         let db_path = scratch_dir.join("telemetry.db");
         let conn =
             Connection::open(&db_path).map_err(|e| format!("open scratch telemetry db: {e}"))?;
+        // page_size and auto_vacuum MUST be set before WAL mode initializes page 1 on disk,
+        // otherwise SQLite silently ignores auto_vacuum on newly created databases.
         conn.execute_batch(
             "
+            PRAGMA page_size = 4096;
+            PRAGMA auto_vacuum = INCREMENTAL;
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA busy_timeout = 5000;
-            PRAGMA page_size = 4096;
-            PRAGMA auto_vacuum = INCREMENTAL;
 
             CREATE TABLE IF NOT EXISTS request_logs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -239,6 +243,14 @@ impl TelemetryStore {
                 conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl};"))
                     .map_err(|e| format!("add {table}.{column}: {e}"))?;
             }
+        }
+
+        // Migrate pre-existing telemetry.db files created with auto_vacuum = NONE (0).
+        let auto_vac: i64 = conn
+            .query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))
+            .unwrap_or(0);
+        if auto_vac != 2 {
+            let _ = conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;");
         }
 
         let scratch_conn = Arc::new(Mutex::new(conn));
@@ -608,6 +620,7 @@ impl TelemetryStore {
         // Keyset batches: one batch loads at most FLUSH_BATCH rows, one run moves at most
         // MAX_FLUSH_ROWS rows. Memory and run time stay flat regardless of the backlog size.
         let mut flushed_requests = 0usize;
+        let mut truncated = false;
         let mut cursor: i64 = 0;
         loop {
             let reqs: Vec<RequestLogEntry> = {
@@ -691,17 +704,25 @@ impl TelemetryStore {
                 tx.commit().map_err(|e| e.to_string())?;
             }
             if flushed_requests >= MAX_FLUSH_ROWS {
+                truncated = true;
                 break;
             }
         }
+        let mut deleted_any = false;
         if flushed_requests > 0 {
             if let Ok(conn) = self.scratch_conn.lock() {
-                let _ = conn.execute(
-                    "DELETE FROM request_logs WHERE flushed = 1 AND id <= (
-                        SELECT id FROM request_logs ORDER BY id DESC LIMIT 1 OFFSET 10000
-                     )",
-                    [],
-                );
+                if conn
+                    .execute(
+                        "DELETE FROM request_logs WHERE flushed = 1 AND id <= (
+                            SELECT id FROM request_logs ORDER BY id DESC LIMIT 1 OFFSET 10000
+                         )",
+                        [],
+                    )
+                    .unwrap_or(0)
+                    > 0
+                {
+                    deleted_any = true;
+                }
             }
         }
 
@@ -770,16 +791,30 @@ impl TelemetryStore {
                 tx.commit().map_err(|e| e.to_string())?;
             }
             if flushed_audits >= MAX_FLUSH_ROWS {
+                truncated = true;
                 break;
             }
         }
         if flushed_audits > 0 {
             if let Ok(conn) = self.scratch_conn.lock() {
-                let _ = conn.execute(
-                    "DELETE FROM audit_logs WHERE flushed = 1 AND id <= (
-                        SELECT id FROM audit_logs ORDER BY id DESC LIMIT 1 OFFSET 5000
-                     )",
-                    [],
+                if conn
+                    .execute(
+                        "DELETE FROM audit_logs WHERE flushed = 1 AND id <= (
+                            SELECT id FROM audit_logs ORDER BY id DESC LIMIT 1 OFFSET 5000
+                         )",
+                        [],
+                    )
+                    .unwrap_or(0)
+                    > 0
+                {
+                    deleted_any = true;
+                }
+            }
+        }
+        if deleted_any {
+            if let Ok(conn) = self.scratch_conn.lock() {
+                let _ = conn.execute_batch(
+                    "PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);",
                 );
             }
         }
@@ -818,6 +853,7 @@ impl TelemetryStore {
             flushed_audits,
             archived_files,
             flushed_at: now.to_rfc3339(),
+            truncated,
         })
     }
 
@@ -1532,6 +1568,19 @@ mod tests {
         let p2 = unique_archive_path(&base, "requests-2026-01-01.jsonl", 1700000000);
         assert_ne!(p1, p2);
         assert!(p2.ends_with("requests-2026-01-01-1700000000.jsonl.zst"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn auto_vacuum_is_incremental_on_open() {
+        let (store, base) = temp_store("autovac");
+        let mode: i64 = store
+            .scratch_conn
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, 2, "telemetry.db must use INCREMENTAL auto_vacuum (2)");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

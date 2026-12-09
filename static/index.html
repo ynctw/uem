@@ -620,6 +620,7 @@ function installFkEscape() {
     input.replaceWith(sel);
     renderFkSelects();
     setFkValue(sel, input.value.trim());
+    if (cfg.id === 'expClientFilter') renderExposures();
   };
   document.body.addEventListener('focusout', restore, true);
 }
@@ -762,7 +763,12 @@ function renderExposures() {
     <td><button class="btn sec sm" data-action="edit-exposure" data-id="${esc(e.id)}">Edit</button>
         <button class="btn danger sm" data-action="del-exposure" data-id="${esc(e.id)}">Delete</button></td></tr>`).join('');
 }
-document.getElementById('expClientFilter').addEventListener('input', renderExposures);
+document.body.addEventListener('input', (ev) => {
+  if (ev.target && ev.target.id === 'expClientFilter') renderExposures();
+});
+document.body.addEventListener('change', (ev) => {
+  if (ev.target && ev.target.id === 'expClientFilter') renderExposures();
+});
 
 document.getElementById('btnSaveSettings').addEventListener('click', () => runSafe(async () => {
   // Every field is required by the server. An emptied box falls back to the stored value, so

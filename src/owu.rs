@@ -247,7 +247,9 @@ async fn retire_stale_models(
             .send()
             .await;
         match res {
-            Ok(r) if r.status().is_success() => retired += 1,
+            Ok(r) if r.status().is_success() || r.status() == reqwest::StatusCode::NOT_FOUND => {
+                retired += 1
+            }
             Ok(r) => {
                 tracing::warn!(model = %id, status = %r.status(), "OWU stale model delete failed");
                 keep.push(id.clone());
@@ -453,10 +455,11 @@ fn collect_sync_targets(
                 });
             }
         }
-        for d in &snap.discovered_models {
-            if !enabled_backends.contains(d.backend_id.as_str()) {
+        for upstream_id in snap.discovered_by_upstream.keys() {
+            let Some((_, d)) = crate::proxy::find_discovered_for_upstream(&snap, upstream_id)
+            else {
                 continue;
-            }
+            };
             if let Some(ctx) = d.context_length {
                 let thresh = ((ctx as f64) * ratio).round() as i64;
                 let (in_m, out_m) = crate::defaults::modalities_for_modality(&d.modality);

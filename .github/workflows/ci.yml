@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   rust-test:
     runs-on: ubuntu-latest
@@ -40,12 +43,12 @@ jobs:
           echo "Unauth /v1/models HTTP $code"
           test "$code" = "401"
 
-          # Extract bootstrapped admin token from container logs
-          TOKEN=$(docker compose logs uem | grep -oE 'uem_admin_[0-9a-f]+' | head -n1)
+          # Extract bootstrapped admin token from the mode-0600 bootstrap file (secrets are not logged by default)
+          TOKEN=$(docker compose exec -T uem cat /data/bootstrap-credentials.txt | grep -oE 'uem_admin_[0-9a-f]+' | head -n1)
           test -n "$TOKEN"
 
           # Authenticated status, models, and flush must succeed
-          curl -fsS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8090/api/admin/status | grep -q '"version":"0.1.6"'
+          curl -fsS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8090/api/admin/status | grep -q '"version":"0.1.7"'
           curl -fsS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8090/v1/models | grep -q '"object":"list"'
           curl -fsS -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8090/api/admin/flush | grep -q '"flushed_at"'
 

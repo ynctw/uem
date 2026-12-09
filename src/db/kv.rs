@@ -105,6 +105,13 @@ impl ConfigDb {
     /// Saves OWU config atomically under a single DB lock.
     /// Preserves stored `api_key` if incoming `api_key` is empty unless `clear_api_key` is true.
     pub fn set_owu_config(&self, incoming: &OwuConfig) -> Result<OwuConfig, String> {
+        let base_trimmed = incoming.base_url.trim().trim_end_matches('/');
+        if !base_trimmed.is_empty()
+            && !base_trimmed.starts_with("http://")
+            && !base_trimmed.starts_with("https://")
+        {
+            return Err("Open WebUI base_url must start with http:// or https://".to_string());
+        }
         let conn = self.lock_conn()?;
         let existing = Self::read_owu_config_locked(&conn);
         let final_key = if incoming.clear_api_key {
@@ -116,7 +123,7 @@ impl ConfigDb {
         };
         let merged = OwuConfig {
             enabled: incoming.enabled,
-            base_url: incoming.base_url.trim_end_matches('/').to_string(),
+            base_url: base_trimmed.to_string(),
             has_api_key: !final_key.is_empty(),
             api_key: final_key,
             clear_api_key: false,

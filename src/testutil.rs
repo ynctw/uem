@@ -373,6 +373,7 @@ impl TestEnv {
             inflight_streams: old.inflight_streams.clone(),
             inflight_notify: old.inflight_notify.clone(),
             stream_slots: old.stream_slots.clone(),
+            multipart_slots: old.multipart_slots.clone(),
             draining: old.draining.clone(),
             nonstream_timeout: old.nonstream_timeout,
         });
@@ -463,6 +464,7 @@ impl TestEnv {
             inflight_streams: Arc::new(AtomicUsize::new(0)),
             inflight_notify: Arc::new(Notify::new()),
             stream_slots: Arc::new(Semaphore::new(32)),
+            multipart_slots: Arc::new(Semaphore::new(16)),
             draining: Arc::new(AtomicBool::new(false)),
             nonstream_timeout: None,
         });
@@ -499,6 +501,7 @@ impl TestEnv {
             inflight_streams: old.inflight_streams.clone(),
             inflight_notify: old.inflight_notify.clone(),
             stream_slots: old.stream_slots.clone(),
+            multipart_slots: old.multipart_slots.clone(),
             draining: old.draining.clone(),
             nonstream_timeout: old.nonstream_timeout,
         })

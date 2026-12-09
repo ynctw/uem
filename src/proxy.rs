@@ -28,7 +28,20 @@ use uuid::Uuid;
 
 const MAX_CAPTURE_BYTES: usize = 512 * 1024;
 const MAX_SSE_LINE_BYTES: usize = 64 * 1024;
+const MAX_NONSTREAM_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_USAGE_PARSE_BYTES: usize = 2 * 1024 * 1024;
+const DEFAULT_HEADER_TIMEOUT_SECS: u64 = 600;
 const VIRTUAL_ADMIN_CLIENT_ID: &str = "__uem_admin__";
+
+fn sanitize_upstream_err(e: &reqwest::Error) -> &'static str {
+    if e.is_timeout() {
+        "upstream backend timed out"
+    } else if e.is_connect() {
+        "upstream backend unreachable"
+    } else {
+        "upstream backend request failed"
+    }
+}
 
 pub struct AppState {
     pub config: crate::config::RuntimeConfig,
@@ -45,6 +58,8 @@ pub struct AppState {
     pub inflight_notify: Arc<Notify>,
     /// One permit per streaming pump. Bounds how many tasks a wedged backend can pin at once.
     pub stream_slots: Arc<Semaphore>,
+    /// Bounds concurrent heavy multipart uploads (up to 128 MiB each) to prevent OOM.
+    pub multipart_slots: Arc<Semaphore>,
     /// Set when SIGTERM or SIGINT arrives. Inference calls answer 503 while the process drains.
     pub draining: Arc<AtomicBool>,
     /// Total timeout for non-streaming upstream calls. `None` means no total timeout.
@@ -1285,9 +1300,30 @@ pub async fn proxy_json_endpoint(
         decision.backend_base_url.trim_end_matches('/'),
         endpoint_path
     );
+    // Reserve the streaming permit BEFORE hitting upstream so a stream flood cannot bypass
+    // UEM_MAX_INFLIGHT_STREAMS or dispatch wasted GPU prompts while all slots are occupied.
+    let mut pre_slot = if is_stream {
+        match take_stream_slot(&state) {
+            Some(s) => Some(s),
+            None => {
+                return stream_budget_full(
+                    &state,
+                    &client,
+                    &ts,
+                    &req_id,
+                    endpoint_path,
+                    &requested_model,
+                    start,
+                );
+            }
+        }
+    } else {
+        None
+    };
+
     let mut ub = state.http.post(&upstream_url).json(&payload);
     // A non-streaming call carries a total timeout, so a wedged backend cannot pin the handler
-    // forever. A stream must not be cut off mid-response, so it keeps no total timeout.
+    // forever. A stream keeps no total body timeout, but awaits response headers with a bounded timeout.
     if let Some(timeout) = state.nonstream_timeout.filter(|_| !is_stream) {
         ub = ub.timeout(timeout);
     }
@@ -1297,10 +1333,27 @@ pub async fn proxy_json_endpoint(
         }
     }
 
-    let upstream_resp = match ub.send().await {
+    let send_res = if is_stream {
+        let hdr_timeout = state
+            .nonstream_timeout
+            .unwrap_or_else(|| Duration::from_secs(DEFAULT_HEADER_TIMEOUT_SECS));
+        match tokio::time::timeout(hdr_timeout, ub.send()).await {
+            Ok(r) => r.map_err(|e| (format!("upstream error: {e}"), sanitize_upstream_err(&e))),
+            Err(_) => Err((
+                "upstream response header timed out".to_string(),
+                "upstream backend timed out",
+            )),
+        }
+    } else {
+        ub.send()
+            .await
+            .map_err(|e| (format!("upstream error: {e}"), sanitize_upstream_err(&e)))
+    };
+
+    let upstream_resp = match send_res {
         Ok(r) => r,
-        Err(e) => {
-            let err_msg = format!("upstream error: {e}");
+        Err((internal_msg, public_msg)) => {
+            tracing::warn!(request_id = %req_id, backend = %decision.backend_name, "{internal_msg}");
             record_error_telemetry(
                 &state.telemetry,
                 ts,
@@ -1316,9 +1369,9 @@ pub async fn proxy_json_endpoint(
                 is_stream,
                 StatusCode::BAD_GATEWAY,
                 start.elapsed().as_millis() as u64,
-                err_msg.clone(),
+                internal_msg,
             );
-            return json_err(StatusCode::BAD_GATEWAY, &err_msg);
+            return json_err(StatusCode::BAD_GATEWAY, public_msg);
         }
     };
 
@@ -1335,8 +1388,9 @@ pub async fn proxy_json_endpoint(
     let is_sse = content_type.to_ascii_lowercase().contains("text/event-stream");
 
     if is_stream || is_sse || is_binary {
-        // One permit per pump bounds how many tasks a wedged backend can pin at once.
-        let Some(slot) = take_stream_slot(&state) else {
+        // Reuse the pre-acquired permit for stream requests, or acquire one now if a non-stream
+        // request returned SSE or binary content.
+        let Some(slot) = pre_slot.take().or_else(|| take_stream_slot(&state)) else {
             return stream_budget_full(
                 &state,
                 &client,
@@ -1383,37 +1437,74 @@ pub async fn proxy_json_endpoint(
         );
     }
 
-    // Non-streaming JSON response (fail with 502 on read error + record telemetry)
-    let bytes = match upstream_resp.bytes().await {
-        Ok(b) => b,
-        Err(e) => {
-            let msg = format!("upstream read error: {e}");
-            record_error_telemetry(
-                &state.telemetry,
-                ts,
-                req_id,
-                client.name,
-                endpoint_path,
-                requested_model,
-                &decision.backend_id,
-                &decision.backend_name,
-                decision.upstream_model,
-                requested_voice,
-                decision.upstream_voice,
-                false,
-                StatusCode::BAD_GATEWAY,
-                start.elapsed().as_millis() as u64,
-                msg.clone(),
-            );
-            return json_err(StatusCode::BAD_GATEWAY, &msg);
+    // Non-streaming JSON response with a hard byte cap so oversized upstream payloads cannot OOM UEM.
+    let mut body_buf = Vec::new();
+    let mut body_stream = upstream_resp.bytes_stream();
+    while let Some(chunk_res) = body_stream.next().await {
+        match chunk_res {
+            Ok(chunk) => {
+                if body_buf.len().saturating_add(chunk.len()) > MAX_NONSTREAM_RESPONSE_BYTES {
+                    let msg = format!(
+                        "upstream non-streaming response exceeded {} byte cap",
+                        MAX_NONSTREAM_RESPONSE_BYTES
+                    );
+                    record_error_telemetry(
+                        &state.telemetry,
+                        ts,
+                        req_id,
+                        client.name,
+                        endpoint_path,
+                        requested_model,
+                        &decision.backend_id,
+                        &decision.backend_name,
+                        decision.upstream_model,
+                        requested_voice,
+                        decision.upstream_voice,
+                        false,
+                        StatusCode::BAD_GATEWAY,
+                        start.elapsed().as_millis() as u64,
+                        msg,
+                    );
+                    return json_err(
+                        StatusCode::BAD_GATEWAY,
+                        "upstream response exceeded maximum allowed size",
+                    );
+                }
+                body_buf.extend_from_slice(&chunk);
+            }
+            Err(e) => {
+                let msg = format!("upstream read error: {e}");
+                tracing::warn!(request_id = %req_id, backend = %decision.backend_name, "{msg}");
+                record_error_telemetry(
+                    &state.telemetry,
+                    ts,
+                    req_id,
+                    client.name,
+                    endpoint_path,
+                    requested_model,
+                    &decision.backend_id,
+                    &decision.backend_name,
+                    decision.upstream_model,
+                    requested_voice,
+                    decision.upstream_voice,
+                    false,
+                    StatusCode::BAD_GATEWAY,
+                    start.elapsed().as_millis() as u64,
+                    msg,
+                );
+                return json_err(StatusCode::BAD_GATEWAY, "upstream response read failed");
+            }
         }
-    };
+    }
+    let bytes = Bytes::from(body_buf);
     let total_ms = start.elapsed().as_millis() as u64;
     let resp_str = String::from_utf8_lossy(&bytes);
 
-    // Single JSON parse only when needed (video job registration or usage extraction)
+    // Single JSON parse only when needed (video job registration or bounded usage extraction)
     let is_video_create = endpoint_path == "/v1/videos/generations" && status_u16 < 400;
-    let parsed_json = if is_video_create || resp_str.contains("\"usage\"") {
+    let parsed_json = if is_video_create
+        || (bytes.len() <= MAX_USAGE_PARSE_BYTES && resp_str.contains("\"usage\""))
+    {
         serde_json::from_str::<Value>(&resp_str).ok()
     } else {
         None
@@ -1431,10 +1522,36 @@ pub async fn proxy_json_endpoint(
                     let jid_owned = jid.to_string();
                     let bid = decision.backend_id.clone();
                     let cid = client.id.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        db_c.record_video_job(&jid_owned, &bid, &cid);
+                    let rec_res = tokio::task::spawn_blocking(move || {
+                        db_c.record_video_job(&jid_owned, &bid, &cid)
                     })
-                    .await;
+                    .await
+                    .map_err(|e| format!("video job task join error: {e}"))
+                    .and_then(|r| r);
+                    if let Err(e) = rec_res {
+                        tracing::warn!(request_id = %req_id, error = %e, "failed to record video job ownership");
+                        record_error_telemetry(
+                            &state.telemetry,
+                            ts,
+                            req_id,
+                            client.name,
+                            endpoint_path,
+                            requested_model,
+                            &decision.backend_id,
+                            &decision.backend_name,
+                            decision.upstream_model,
+                            requested_voice,
+                            decision.upstream_voice,
+                            false,
+                            StatusCode::BAD_GATEWAY,
+                            total_ms,
+                            e,
+                        );
+                        return json_err(
+                            StatusCode::BAD_GATEWAY,
+                            "failed to register video job ownership",
+                        );
+                    }
                 }
             }
         }
@@ -1543,6 +1660,23 @@ pub async fn proxy_multipart_endpoint(
     let req_id = Uuid::new_v4().to_string();
     let start = Instant::now();
     let ts = Utc::now().to_rfc3339();
+
+    // Bound concurrent heavy multipart uploads (up to 128 MiB each) to protect memory.
+    let Ok(_mp_slot) = state.multipart_slots.clone().try_acquire_owned() else {
+        let msg = "too many concurrent multipart uploads; retry later";
+        record_client_error(
+            &state,
+            &client,
+            &ts,
+            &req_id,
+            endpoint_path,
+            "",
+            StatusCode::TOO_MANY_REQUESTS,
+            msg,
+            start,
+        );
+        return json_err(StatusCode::TOO_MANY_REQUESTS, msg);
+    };
 
     type MultipartField = (String, Option<String>, Option<String>, Vec<u8>);
     let mut fields: Vec<MultipartField> = Vec::new();
@@ -1746,9 +1880,14 @@ pub async fn proxy_multipart_endpoint(
             present_keys.insert(name);
             form = form.text("model", decision.upstream_model.clone());
             summary_parts.push(format!("model={}->{}", requested_model, decision.upstream_model));
-        } else if !is_binary_part && forced_overrides.contains_key(&name) {
-            // Skip client-supplied field; forced override will be appended below
-            raw_parts.push(format!("{name}={}", String::from_utf8_lossy(&data)));
+        } else if forced_overrides.contains_key(&name) {
+            // Drop any client-supplied field whose name is forced, regardless of filename or
+            // Content-Type, so clients cannot smuggle a binary part ahead of `!key` overrides.
+            raw_parts.push(if is_binary_part {
+                format!("{name}=<dropped forced binary part {}B>", data.len())
+            } else {
+                format!("{name}={}", String::from_utf8_lossy(&data))
+            });
             continue;
         } else if is_binary_part {
             present_keys.insert(name.clone());
@@ -1789,26 +1928,48 @@ pub async fn proxy_multipart_endpoint(
         form = form.text(k, v);
     }
 
+    // Reserve a stream slot BEFORE uploading to upstream so full slots reject immediately.
+    let Some(slot) = take_stream_slot(&state) else {
+        return stream_budget_full(
+            &state,
+            &client,
+            &ts,
+            &req_id,
+            endpoint_path,
+            &requested_model,
+            start,
+        );
+    };
+
     let upstream_url = format!(
         "{}{}",
         decision.backend_base_url.trim_end_matches('/'),
         endpoint_path
     );
     let mut ub = state.http.post(&upstream_url).multipart(form);
-    // A multipart upload is never a stream, so it always carries the total timeout.
-    if let Some(timeout) = state.nonstream_timeout {
-        ub = ub.timeout(timeout);
-    }
     if let Some(ref k) = decision.backend_api_key {
         if !k.is_empty() {
             ub = ub.bearer_auth(k);
         }
     }
 
-    let resp = match ub.send().await {
+    // Bound header/upload wait without applying reqwest's total-request timeout, which would
+    // terminate long-running SSE audio transcription streams mid-response.
+    let hdr_timeout = state
+        .nonstream_timeout
+        .unwrap_or_else(|| Duration::from_secs(DEFAULT_HEADER_TIMEOUT_SECS));
+    let send_res = match tokio::time::timeout(hdr_timeout, ub.send()).await {
+        Ok(r) => r.map_err(|e| (format!("upstream error: {e}"), sanitize_upstream_err(&e))),
+        Err(_) => Err((
+            "upstream multipart response header timed out".to_string(),
+            "upstream backend timed out",
+        )),
+    };
+
+    let resp = match send_res {
         Ok(r) => r,
-        Err(e) => {
-            let msg = format!("upstream error: {e}");
+        Err((internal_msg, public_msg)) => {
+            tracing::warn!(request_id = %req_id, backend = %decision.backend_name, "{internal_msg}");
             record_error_telemetry(
                 &state.telemetry,
                 ts,
@@ -1824,9 +1985,9 @@ pub async fn proxy_multipart_endpoint(
                 false,
                 StatusCode::BAD_GATEWAY,
                 start.elapsed().as_millis() as u64,
-                msg.clone(),
+                internal_msg,
             );
-            return json_err(StatusCode::BAD_GATEWAY, &msg);
+            return json_err(StatusCode::BAD_GATEWAY, public_msg);
         }
     };
 
@@ -1856,19 +2017,6 @@ pub async fn proxy_multipart_endpoint(
         truncate_str(&raw_parts.join(", "), MAX_CAPTURE_BYTES)
     } else {
         String::new()
-    };
-
-    // One permit per pump bounds how many tasks a wedged backend can pin at once.
-    let Some(slot) = take_stream_slot(&state) else {
-        return stream_budget_full(
-            &state,
-            &client,
-            &ts,
-            &req_id,
-            endpoint_path,
-            &requested_model,
-            start,
-        );
     };
 
     spawn_stream_pump(
@@ -2069,6 +2217,18 @@ pub async fn handle_videos_status(
         return json_err(code, &msg);
     };
 
+    let Some(slot) = take_stream_slot(&state) else {
+        return stream_budget_full(
+            &state,
+            &client,
+            &ts,
+            &req_id,
+            endpoint,
+            job_id.as_str(),
+            start,
+        );
+    };
+
     let url = format!(
         "{}/v1/videos/generations/{job_id}",
         b.base_url.trim_end_matches('/')
@@ -2079,25 +2239,22 @@ pub async fn handle_videos_status(
             req = req.bearer_auth(k);
         }
     }
-    match req.send().await {
+    let hdr_timeout = state
+        .nonstream_timeout
+        .unwrap_or_else(|| Duration::from_secs(DEFAULT_HEADER_TIMEOUT_SECS));
+    let send_res = match tokio::time::timeout(hdr_timeout, req.send()).await {
+        Ok(r) => r.map_err(|e| (format!("upstream error: {e}"), sanitize_upstream_err(&e))),
+        Err(_) => Err((
+            "upstream video status header timed out".to_string(),
+            "upstream backend timed out",
+        )),
+    };
+    match send_res {
         Ok(resp) => {
             let status_u16 = resp.status().as_u16();
             let status = StatusCode::from_u16(status_u16).unwrap_or(StatusCode::BAD_GATEWAY);
             let hdrs = resp.headers().clone();
             let stream_guard = StreamGuard::new(&state);
-
-            // One permit per pump bounds how many tasks a wedged backend can pin at once.
-            let Some(slot) = take_stream_slot(&state) else {
-                return stream_budget_full(
-                    &state,
-                    &client,
-                    &ts,
-                    &req_id,
-                    endpoint,
-                    job_id.as_str(),
-                    start,
-                );
-            };
 
             // Video status has no router decision; build the seam context from the job's backend.
             let post = Box::new((
@@ -2156,8 +2313,8 @@ pub async fn handle_videos_status(
                 },
             )
         }
-        Err(e) => {
-            let msg = format!("upstream error: {e}");
+        Err((internal_msg, public_msg)) => {
+            tracing::warn!(request_id = %req_id, backend = %b.name, "{internal_msg}");
             record_error_telemetry(
                 &state.telemetry,
                 ts,
@@ -2173,9 +2330,9 @@ pub async fn handle_videos_status(
                 false,
                 StatusCode::BAD_GATEWAY,
                 start.elapsed().as_millis() as u64,
-                msg.clone(),
+                internal_msg,
             );
-            json_err(StatusCode::BAD_GATEWAY, &msg)
+            json_err(StatusCode::BAD_GATEWAY, public_msg)
         }
     }
 }

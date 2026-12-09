@@ -381,7 +381,7 @@ mod tests {
         );
 
         // Video jobs survive in persistent config.db
-        db.record_video_job("vid-123", "backend-1", &client.id);
+        db.record_video_job("vid-123", "backend-1", &client.id).unwrap();
         assert_eq!(
             db.lookup_video_job("vid-123"),
             Some(("backend-1".into(), client.id.clone()))
@@ -462,8 +462,10 @@ mod tests {
             })
             .unwrap();
 
-        db.record_video_job("vid-a", &backend.id, &client.id);
-        db.record_video_job("vid-b", &backend.id, &client.id);
+        db.record_video_job("vid-a", &backend.id, &client.id).unwrap();
+        db.record_video_job("vid-b", &backend.id, &client.id).unwrap();
+        // A different client cannot overwrite an existing job_id.
+        assert!(db.record_video_job("vid-a", &backend.id, "other-client").is_err());
 
         // Deleting the backend removes its job rows.
         db.delete_backend(&backend.id).unwrap();
@@ -471,8 +473,8 @@ mod tests {
         assert!(db.lookup_video_job("vid-b").is_none());
 
         // The age purge deletes only rows older than the cutoff.
-        db.record_video_job("vid-old", "gone", &client.id);
-        db.record_video_job("vid-new", "gone", &client.id);
+        db.record_video_job("vid-old", "gone", &client.id).unwrap();
+        db.record_video_job("vid-new", "gone", &client.id).unwrap();
         {
             let conn = db.lock_conn().unwrap();
             conn.execute(

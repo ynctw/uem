@@ -173,6 +173,7 @@ async fn run_server() -> Result<(), String> {
         inflight_streams: Arc::new(AtomicUsize::new(0)),
         inflight_notify: Arc::new(Notify::new()),
         stream_slots: Arc::new(Semaphore::new(cfg.max_inflight_streams)),
+        multipart_slots: Arc::new(Semaphore::new(16)),
         draining: Arc::new(AtomicBool::new(false)),
         nonstream_timeout: (cfg.upstream_nonstream_timeout_secs > 0)
             .then(|| Duration::from_secs(cfg.upstream_nonstream_timeout_secs)),
@@ -252,9 +253,14 @@ async fn run_server() -> Result<(), String> {
                                     flushed_requests = rep.flushed_requests,
                                     flushed_audits = rep.flushed_audits,
                                     archived_files = rep.archived_files,
+                                    truncated = rep.truncated,
                                     "periodic scratch flush complete"
                                 );
-                                last_flush = tokio::time::Instant::now();
+                                if rep.truncated {
+                                    retry_in = Some(Duration::from_secs(1));
+                                } else {
+                                    last_flush = tokio::time::Instant::now();
+                                }
                             }
                             Ok(Err(e)) => {
                                 tracing::error!(error = %e, "periodic scratch flush failed");
@@ -323,9 +329,19 @@ async fn run_server() -> Result<(), String> {
     let ds = state.db.get_dynamic_settings();
     let db_final = state.db.clone();
     let tel_final = state.telemetry.clone();
-    match tokio::task::spawn_blocking(move || {
+    match tokio::task::spawn_blocking(move || -> Result<telemetry::FlushReport, String> {
         db_final.flush_key_last_used();
-        tel_final.flush_and_archive(ds.archive_after_days)
+        let deadline = std::time::Instant::now() + Duration::from_secs(12);
+        let mut total = tel_final.flush_and_archive(ds.archive_after_days)?;
+        while total.truncated && std::time::Instant::now() < deadline {
+            let next = tel_final.flush_and_archive(ds.archive_after_days)?;
+            total.flushed_requests += next.flushed_requests;
+            total.flushed_audits += next.flushed_audits;
+            total.archived_files += next.archived_files;
+            total.flushed_at = next.flushed_at;
+            total.truncated = next.truncated;
+        }
+        Ok(total)
     })
     .await
     {
@@ -333,6 +349,7 @@ async fn run_server() -> Result<(), String> {
             flushed_requests = rep.flushed_requests,
             flushed_audits = rep.flushed_audits,
             archived_files = rep.archived_files,
+            truncated = rep.truncated,
             "shutdown flush complete"
         ),
         Ok(Err(e)) => tracing::error!(error = %e, "shutdown flush failed"),
@@ -375,15 +392,26 @@ fn write_bootstrap_secrets(
             std::fs::create_dir_all(parent)?;
         }
     }
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)?;
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to write bootstrap secrets to a symlink",
+            ));
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
     let mut out = std::io::BufWriter::new(&mut file);
     writeln!(
@@ -701,7 +729,8 @@ mod router_tests {
     async fn video_job_status_maps_errors() {
         let env = TestEnv::new().await;
         env.db
-            .record_video_job("vid-down", &env.backend_id, &env.client_id);
+            .record_video_job("vid-down", &env.backend_id, &env.client_id)
+            .unwrap();
         env.db
             .upsert_backend(
                 Some(env.backend_id.clone()),

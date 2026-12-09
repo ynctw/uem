@@ -40,7 +40,21 @@ struct WebAssets;
 
 pub async fn serve_index() -> Response {
     match WebAssets::get("index.html") {
-        Some(content) => Html(String::from_utf8_lossy(&content.data).to_string()).into_response(),
+        Some(content) => {
+            let mut resp =
+                Html(String::from_utf8_lossy(&content.data).to_string()).into_response();
+            let h = resp.headers_mut();
+            h.insert("x-frame-options", HeaderValue::from_static("DENY"));
+            h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+            h.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+            h.insert(
+                "content-security-policy",
+                HeaderValue::from_static(
+                    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+                ),
+            );
+            resp
+        }
         None => (StatusCode::NOT_FOUND, "UI missing").into_response(),
     }
 }
@@ -74,82 +88,149 @@ fn err(status: StatusCode, msg: &str) -> Response {
 
 // ---- Login rate limiting ----
 
-/// Sliding-window limiter for login attempts. One window covers one client
-/// address and one username. A window holds at most `per_min` attempts and
-/// spans 60 seconds. Every call removes expired entries first, so the map
-/// cannot grow without bound.
+const MAX_RATE_LIMIT_KEYS: usize = 4096;
+
+/// Sliding-window limiter for login attempts. Enforces both a per-`(ip, username)` limit
+/// (`per_min`) and a per-IP aggregate limit (`per_ip_min`) with a hard key cap so random-username
+/// floods cannot bypass rate limiting or grow memory unboundedly.
 pub struct LoginRateLimit {
-    windows: Mutex<HashMap<String, VecDeque<Instant>>>,
+    state: Mutex<RateLimitMaps>,
     per_min: usize,
+    per_ip_min: usize,
+}
+
+struct RateLimitMaps {
+    per_pair: HashMap<String, VecDeque<Instant>>,
+    per_ip: HashMap<String, VecDeque<Instant>>,
 }
 
 impl LoginRateLimit {
     pub fn new(per_min: usize) -> Self {
+        let per_min = per_min.max(1);
         Self {
-            windows: Mutex::new(HashMap::new()),
-            per_min: per_min.max(1),
+            state: Mutex::new(RateLimitMaps {
+                per_pair: HashMap::new(),
+                per_ip: HashMap::new(),
+            }),
+            per_min,
+            per_ip_min: per_min.saturating_mul(3).max(per_min),
         }
     }
 
-    /// Records one attempt. Returns `None` when the attempt is allowed. Returns
-    /// the remaining wait in whole seconds when the window is already full. A
-    /// rejected attempt does not extend the window.
-    pub fn check(&self, key: &str) -> Option<u64> {
-        let mut map = self
-            .windows
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let now = Instant::now();
-        let window = Duration::from_secs(60);
+    fn prune_map(map: &mut HashMap<String, VecDeque<Instant>>, now: Instant, window: Duration) {
         map.retain(|_, attempts| {
-            while attempts.front().is_some_and(|t| now.duration_since(*t) >= window) {
+            while attempts
+                .front()
+                .is_some_and(|t| now.duration_since(*t) >= window)
+            {
                 attempts.pop_front();
             }
             !attempts.is_empty()
         });
-        if let Some(attempts) = map.get(key) {
+    }
+
+    /// Records one login attempt for `(ip, username)`. Returns `None` when allowed, or the
+    /// remaining wait in whole seconds when either the per-IP or per-pair window is full.
+    pub fn check_login(&self, ip: &str, username: &str) -> Option<u64> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = Instant::now();
+        let window = Duration::from_secs(60);
+        Self::prune_map(&mut guard.per_ip, now, window);
+        Self::prune_map(&mut guard.per_pair, now, window);
+
+        if let Some(attempts) = guard.per_ip.get(ip) {
+            if attempts.len() >= self.per_ip_min {
+                let age = now.duration_since(*attempts.front().unwrap_or(&now));
+                return Some(window.saturating_sub(age).as_secs().clamp(1, 60));
+            }
+        } else if guard.per_ip.len() >= MAX_RATE_LIMIT_KEYS {
+            return Some(60);
+        }
+
+        let pair_key = format!("{ip}|{username}");
+        if let Some(attempts) = guard.per_pair.get(&pair_key) {
             if attempts.len() >= self.per_min {
                 let age = now.duration_since(*attempts.front().unwrap_or(&now));
                 return Some(window.saturating_sub(age).as_secs().clamp(1, 60));
             }
+        } else if guard.per_pair.len() >= MAX_RATE_LIMIT_KEYS {
+            return Some(60);
         }
-        map.entry(key.to_string()).or_default().push_back(now);
+
+        guard.per_ip.entry(ip.to_string()).or_default().push_back(now);
+        guard.per_pair.entry(pair_key).or_default().push_back(now);
         None
     }
 }
 
-/// Best-known source address for a request. Uses the real socket peer IP by default so
-/// unauthenticated callers cannot bypass `LoginRateLimit` by spoofing `X-Forwarded-For`.
-/// Forwarding headers are honored only when `UEM_TRUST_PROXY_HEADERS=1` (or `true`) is set,
-/// or when `peer` is `None` (e.g., in-process tests without connect info).
-fn client_addr(peer: Option<SocketAddr>, headers: &HeaderMap) -> String {
-    let trust_proxy = std::env::var("UEM_TRUST_PROXY_HEADERS")
+fn trust_proxy_headers() -> bool {
+    std::env::var("UEM_TRUST_PROXY_HEADERS")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
+        .unwrap_or(false)
+}
+
+fn is_secure_request(state: &AppState, headers: &HeaderMap) -> bool {
+    if state.config.tls_enabled() {
+        return true;
+    }
+    if std::env::var("UEM_COOKIE_SECURE")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if trust_proxy_headers() {
+        if let Some(proto) = headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .map(str::trim)
+        {
+            if proto.eq_ignore_ascii_case("https") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Best-known source address for a request. Uses the real socket peer IP by default so
+/// unauthenticated callers cannot bypass `LoginRateLimit` by spoofing forwarding headers.
+/// When `UEM_TRUST_PROXY_HEADERS=1` (or `true`) is set, prefers `X-Real-IP` (typically
+/// overwritten by the reverse proxy) and otherwise uses the rightmost non-empty entry of
+/// `X-Forwarded-For` (appended by the trusted proxy rather than spoofed by the client).
+fn client_addr_with_trust(peer: Option<SocketAddr>, headers: &HeaderMap, trust_proxy: bool) -> String {
     if !trust_proxy {
         if let Some(addr) = peer {
             return addr.ip().to_string();
         }
     }
-    if let Some(first) = headers
+    if let Some(real_ip) = headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return real_ip.to_string();
+    }
+    if let Some(last) = headers
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(str::trim)
+        .and_then(|v| v.split(',').rev().map(str::trim).find(|s| !s.is_empty()))
     {
-        if !first.is_empty() {
-            return first.to_string();
-        }
+        return last.to_string();
     }
     if let Some(addr) = peer {
         return addr.ip().to_string();
     }
-    headers
-        .get("x-real-ip")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".to_string())
+    "unknown".to_string()
+}
+
+fn client_addr(peer: Option<SocketAddr>, headers: &HeaderMap) -> String {
+    client_addr_with_trust(peer, headers, trust_proxy_headers())
 }
 
 fn rate_limited(wait_secs: u64) -> Response {
@@ -191,9 +272,9 @@ pub async fn handle_login(
     // Guard against password guessing. One 60-second window per address and
     // username pair.
     let peer = conn.map(|Extension(ConnectInfo(addr))| addr);
-    let key = format!("{}|{}", client_addr(peer, &headers), req.username);
-    if let Some(wait) = state.login_limit.check(&key) {
-        tracing::info!(target: "uem::auth", "login rejected by rate limit for {key}");
+    let ip = client_addr(peer, &headers);
+    if let Some(wait) = state.login_limit.check_login(&ip, &req.username) {
+        tracing::info!(target: "uem::auth", ip = %ip, user = %req.username, "login rejected by rate limit");
         return rate_limited(wait);
     }
 
@@ -231,7 +312,7 @@ pub async fn handle_login(
     let exp = Utc::now().timestamp() + 86400 * 7;
     let secret = state.db.get_session_secret();
     let tok = sign_session(&req.username, exp, &secret);
-    let secure_attr = if state.config.tls_enabled() {
+    let secure_attr = if is_secure_request(&state, &headers) {
         "; Secure"
     } else {
         ""
@@ -252,8 +333,8 @@ pub async fn handle_login(
     resp
 }
 
-pub async fn handle_logout(State(state): State<Arc<AppState>>) -> Response {
-    let secure_attr = if state.config.tls_enabled() {
+pub async fn handle_logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let secure_attr = if is_secure_request(&state, &headers) {
         "; Secure"
     } else {
         ""
@@ -326,8 +407,13 @@ pub async fn handle_change_password(
         let Some(cur_pw) = req.current_password.clone() else {
             return err(StatusCode::BAD_REQUEST, "current_password is required");
         };
-        let Ok(_permit) = state.login_semaphore.clone().acquire_owned().await else {
-            return err(StatusCode::SERVICE_UNAVAILABLE, "auth unavailable");
+        let wait = tokio::time::timeout(
+            Duration::from_secs(5),
+            state.login_semaphore.clone().acquire_owned(),
+        )
+        .await;
+        let Ok(Ok(_permit)) = wait else {
+            return err(StatusCode::SERVICE_UNAVAILABLE, "auth busy, retry later");
         };
         let cur_hash = {
             let lookup = target_user.clone();
@@ -1161,6 +1247,26 @@ mod tests {
         let peer: SocketAddr = "192.168.1.50:54321".parse().unwrap();
         let mut headers = HeaderMap::new();
         headers.insert("x-forwarded-for", HeaderValue::from_static("1.2.3.4"));
-        assert_eq!(client_addr(Some(peer), &headers), "192.168.1.50");
+        assert_eq!(client_addr_with_trust(Some(peer), &headers, false), "192.168.1.50");
+    }
+
+    #[test]
+    fn client_addr_uses_rightmost_xff_when_proxy_trusted() {
+        let peer: SocketAddr = "10.0.0.1:54321".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("9.9.9.9, 203.0.113.42"),
+        );
+        assert_eq!(client_addr_with_trust(Some(peer), &headers, true), "203.0.113.42");
+    }
+
+    #[test]
+    fn login_rate_limit_caps_random_username_flood_per_ip() {
+        let lim = LoginRateLimit::new(2); // per_ip_min = 6
+        for i in 0..6 {
+            assert!(lim.check_login("192.0.2.10", &format!("user-{i}")).is_none());
+        }
+        assert!(lim.check_login("192.0.2.10", "user-new").is_some());
     }
 }

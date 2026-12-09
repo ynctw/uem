@@ -491,7 +491,15 @@ pub async fn run_ctl(
             // Read-modify-write: a rerun must not reset the fields the operator did not pass.
             let stored = find_stored_row(&client, base, token, &BACKENDS, id.as_deref().unwrap_or(""), &name, None).await?;
             require_on_create(stored.as_ref(), "url", url.as_deref())?;
-            let mut body = stored.unwrap_or_else(|| new_backend_body(&name));
+            let mut body = stored.unwrap_or_else(|| {
+                let mut b = new_backend_body(&name);
+                if let Some(ref custom_id) = id {
+                    if !custom_id.trim().is_empty() {
+                        b["id"] = json!(custom_id.trim());
+                    }
+                }
+                b
+            });
             apply_flags(
                 &mut body,
                 &[
@@ -507,7 +515,9 @@ pub async fn run_ctl(
             body["name"] = json!(name);
             post("/api/admin/backends", body).await
         }
-        CtlCommand::DeleteBackend { id } => del(&format!("/api/admin/backends/{id}")).await,
+        CtlCommand::DeleteBackend { id } => {
+            del(&format!("/api/admin/backends/{}", pct_encode(&id))).await
+        }
         CtlCommand::Poll => post("/api/admin/poll", json!({})).await,
         CtlCommand::Aliases => get("/api/admin/aliases").await,
         CtlCommand::AddAlias {
@@ -528,7 +538,13 @@ pub async fn run_ctl(
                 find_stored_row(&client, base, token, &ALIASES, &id, &alias, None).await?;
             require_on_create(stored.as_ref(), "backend-id", backend_id.as_deref())?;
             require_on_create(stored.as_ref(), "upstream-model", upstream_model.as_deref())?;
-            let mut body = stored.unwrap_or_else(|| new_alias_body(&alias));
+            let mut body = stored.unwrap_or_else(|| {
+                let mut b = new_alias_body(&alias);
+                if !id.trim().is_empty() {
+                    b["id"] = json!(id.trim());
+                }
+                b
+            });
             apply_flags(
                 &mut body,
                 &[
@@ -555,7 +571,9 @@ pub async fn run_ctl(
             body["alias_name"] = json!(alias);
             post("/api/admin/aliases", body).await
         }
-        CtlCommand::DeleteAlias { id } => del(&format!("/api/admin/aliases/{id}")).await,
+        CtlCommand::DeleteAlias { id } => {
+            del(&format!("/api/admin/aliases/{}", pct_encode(&id))).await
+        }
         CtlCommand::Voices => get("/api/admin/voice-aliases").await,
         CtlCommand::AddVoice {
             id,
@@ -569,7 +587,13 @@ pub async fn run_ctl(
                 .await?;
             require_on_create(stored.as_ref(), "backend-id", backend_id.as_deref())?;
             require_on_create(stored.as_ref(), "upstream-voice", upstream_voice.as_deref())?;
-            let mut body = stored.unwrap_or_else(|| new_voice_body(&alias));
+            let mut body = stored.unwrap_or_else(|| {
+                let mut b = new_voice_body(&alias);
+                if !id.trim().is_empty() {
+                    b["id"] = json!(id.trim());
+                }
+                b
+            });
             apply_flags(
                 &mut body,
                 &[
@@ -582,7 +606,9 @@ pub async fn run_ctl(
             body["alias_name"] = json!(alias);
             post("/api/admin/voice-aliases", body).await
         }
-        CtlCommand::DeleteVoice { id } => del(&format!("/api/admin/voice-aliases/{id}")).await,
+        CtlCommand::DeleteVoice { id } => {
+            del(&format!("/api/admin/voice-aliases/{}", pct_encode(&id))).await
+        }
         CtlCommand::Clients => get("/api/admin/clients").await,
         CtlCommand::AddClient {
             id,
@@ -595,7 +621,13 @@ pub async fn run_ctl(
         } => {
             let dp = parse_json_flag("--default-params", default_params.as_deref())?;
             let stored = find_stored_row(&client, base, token, &CLIENTS, &id, &name, None).await?;
-            let mut body = stored.unwrap_or_else(|| new_client_body(&name));
+            let mut body = stored.unwrap_or_else(|| {
+                let mut b = new_client_body(&name);
+                if !id.trim().is_empty() {
+                    b["id"] = json!(id.trim());
+                }
+                b
+            });
             apply_flags(
                 &mut body,
                 &[
@@ -609,7 +641,9 @@ pub async fn run_ctl(
             body["name"] = json!(name);
             post("/api/admin/clients", body).await
         }
-        CtlCommand::DeleteClient { id } => del(&format!("/api/admin/clients/{id}")).await,
+        CtlCommand::DeleteClient { id } => {
+            del(&format!("/api/admin/clients/{}", pct_encode(&id))).await
+        }
         CtlCommand::Exposures { client_id } => {
             let mut req = client
                 .get(format!("{base}/api/admin/exposures"))
@@ -643,7 +677,13 @@ pub async fn run_ctl(
                 Some(client_id.as_str()),
             )
             .await?;
-            let mut body = stored.unwrap_or_else(|| new_exposure_body(&client_id, &model_name));
+            let mut body = stored.unwrap_or_else(|| {
+                let mut b = new_exposure_body(&client_id, &model_name);
+                if !id.trim().is_empty() {
+                    b["id"] = json!(id.trim());
+                }
+                b
+            });
             apply_flags(
                 &mut body,
                 &[
@@ -670,7 +710,9 @@ pub async fn run_ctl(
             body["model_name"] = json!(model_name);
             post("/api/admin/exposures", body).await
         }
-        CtlCommand::DeleteExposure { id } => del(&format!("/api/admin/exposures/{id}")).await,
+        CtlCommand::DeleteExposure { id } => {
+            del(&format!("/api/admin/exposures/{}", pct_encode(&id))).await
+        }
         CtlCommand::Keys => get("/api/admin/keys").await,
         CtlCommand::CreateKey {
             name,
@@ -696,7 +738,9 @@ pub async fn run_ctl(
             )
             .await
         }
-        CtlCommand::RevokeKey { id } => del(&format!("/api/admin/keys/{id}")).await,
+        CtlCommand::RevokeKey { id } => {
+            del(&format!("/api/admin/keys/{}", pct_encode(&id))).await
+        }
         CtlCommand::SetOwu {
             enabled,
             base_url,
@@ -773,7 +817,7 @@ pub async fn run_ctl(
             req.send().await
         }
         CtlCommand::Body { request_id } => {
-            get(&format!("/api/admin/logs/{request_id}/body")).await
+            get(&format!("/api/admin/logs/{}/body", pct_encode(&request_id))).await
         }
         CtlCommand::Inspect => unreachable!(),
         CtlCommand::Capture { enabled } => {
@@ -806,6 +850,18 @@ pub async fn run_ctl(
         return Err(format!("server returned HTTP {status}"));
     }
     Ok(())
+}
+
+fn pct_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
