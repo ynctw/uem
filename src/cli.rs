@@ -752,7 +752,7 @@ pub async fn run_ctl(
         } => {
             // Open WebUI sync is one stored object: read it first, then overwrite the passed flags.
             let settings = fetch_settings_json().await?;
-            let configured = settings["owu"].is_object();
+            let configured = is_owu_configured(&settings["owu"]);
             if !configured && base_url.as_deref().unwrap_or("").trim().is_empty() {
                 return Err(
                     "--base-url is required when Open WebUI sync is not configured yet".to_string(),
@@ -864,6 +864,13 @@ fn pct_encode(s: &str) -> String {
     out
 }
 
+fn is_owu_configured(owu: &Value) -> bool {
+    owu.get("base_url")
+        .and_then(|v| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -927,6 +934,15 @@ mod tests {
         assert!(require_on_create(None, "backend-id", None).is_err());
         assert!(require_on_create(None, "backend-id", Some("  ")).is_err());
         assert!(require_on_create(Some(&json!({"id": "b1"})), "backend-id", None).is_ok());
+    }
+
+    /// Fresh `/api/admin/settings` always returns an `owu` object with empty `base_url`.
+    #[test]
+    fn owu_configured_requires_non_empty_base_url() {
+        assert!(!is_owu_configured(&json!(null)));
+        assert!(!is_owu_configured(&json!({"enabled": false, "base_url": ""})));
+        assert!(!is_owu_configured(&json!({"enabled": false, "base_url": "   "})));
+        assert!(is_owu_configured(&json!({"enabled": false, "base_url": "http://owu:8080"})));
     }
 
     /// A bad JSON flag reports the flag name, not a serde position.

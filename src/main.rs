@@ -1081,4 +1081,32 @@ mod router_tests {
         let (status, _) = status_of(env.state.clone(), attempt("other")).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
+
+    /// Video status polls stream through `spawn_stream_pump` for zero-copy forwarding, but must
+    /// not record `ttft_ms` or mark `stream = true`.
+    #[tokio::test]
+    async fn video_status_poll_records_no_ttft_and_stream_false() {
+        let env = TestEnv::new().await;
+        env.db
+            .record_video_job("job-ttft-check", &env.backend_id, &env.client_id)
+            .unwrap();
+        env.mock
+            .set_body(MockBody::Json(json!({"id": "job-ttft-check", "status": "completed"}).to_string()));
+
+        let (status, text) = status_of(
+            env.state.clone(),
+            get_req("/v1/videos/generations/job-ttft-check", Some(&env.client_key)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+
+        assert!(crate::wait_for_streams(&env.state, std::time::Duration::from_secs(2)).await);
+        let rows = env.recorded_requests(10);
+        let row = rows
+            .iter()
+            .find(|r| r.endpoint == "/v1/videos/generations/{id}")
+            .expect("video status telemetry row");
+        assert!(!row.stream, "video status poll should log stream=false");
+        assert_eq!(row.ttft_ms, None, "video status poll should not record ttft_ms");
+    }
 }

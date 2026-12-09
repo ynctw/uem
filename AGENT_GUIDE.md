@@ -127,10 +127,10 @@ uem ctl change-password --username admin --new-password "new-strong-password"
 - `request_logs` rows and the archived `requests-<day>.jsonl` lines carry `backend_id` (the backend
   UUID) and `backend_name`. Join on `backend_id`. `backend_name` is retained for human reading.
 - The Prometheus `backend` label is the backend **name**. Renaming a backend starts new series.
-- `uem_ttft_ms_sum` / `uem_ttft_ms_count` cover responses UEM streams: chat streams, multipart
-  responses (image results, transcription streams), and video status polls. A plain non-streaming
-  JSON response records no TTFT, so JSON generation and video creation latency stay out of those
-  averages.
+- `uem_ttft_ms_sum` / `uem_ttft_ms_count` cover true streaming responses: chat/completion streams,
+  implicit SSE responses, binary audio/image streams, and SSE multipart transcription streams.
+  Plain non-streaming JSON responses (including non-streaming JSON multipart responses and video
+  status polls) record no TTFT, keeping full-body latency out of those averages.
 - Model labels are bounded. UEM keeps at most 512 distinct `model` label values and a hard cap of
   20 000 series. New model strings past the cap collapse into `model="<other>"`. Job ids never become
   model labels: `GET /v1/videos/generations/{id}` reports `model="<video_status>"`, and a request that
@@ -229,7 +229,7 @@ flags the operator typed on top. A rerun therefore never resets a flag the opera
 - Login attempts are limited both per `(source address, username)` (`UEM_LOGIN_RATE_PER_MIN`,
   default `10` per 60s) and per source IP (`3x` that limit). A full window gets `429` with
   `Retry-After`. UEM uses the real socket peer IP by default; set `UEM_TRUST_PROXY_HEADERS=1` behind
-  a reverse proxy to honor `X-Real-IP` or the rightmost `X-Forwarded-For` entry (and `X-Forwarded-Proto: https`
+  a reverse proxy to honor the rightmost `X-Forwarded-For` entry, falling back to `X-Real-IP` (and `X-Forwarded-Proto: https`
   for the `Secure` session cookie attribute, or set `UEM_COOKIE_SECURE=1` directly).
 - Login also caps concurrent password verifications at four. A caller that waits more than 5 seconds
   for a slot gets `503`.

@@ -199,14 +199,21 @@ fn is_secure_request(state: &AppState, headers: &HeaderMap) -> bool {
 
 /// Best-known source address for a request. Uses the real socket peer IP by default so
 /// unauthenticated callers cannot bypass `LoginRateLimit` by spoofing forwarding headers.
-/// When `UEM_TRUST_PROXY_HEADERS=1` (or `true`) is set, prefers `X-Real-IP` (typically
-/// overwritten by the reverse proxy) and otherwise uses the rightmost non-empty entry of
-/// `X-Forwarded-For` (appended by the trusted proxy rather than spoofed by the client).
+/// When `UEM_TRUST_PROXY_HEADERS=1` (or `true`) is set, prefers the rightmost non-empty entry of
+/// `X-Forwarded-For` (appended by the trusted proxy rather than spoofed by the client), falling
+/// back to `X-Real-IP` only when `X-Forwarded-For` is absent.
 fn client_addr_with_trust(peer: Option<SocketAddr>, headers: &HeaderMap, trust_proxy: bool) -> String {
     if !trust_proxy {
         if let Some(addr) = peer {
             return addr.ip().to_string();
         }
+    }
+    if let Some(last) = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').rev().map(str::trim).find(|s| !s.is_empty()))
+    {
+        return last.to_string();
     }
     if let Some(real_ip) = headers
         .get("x-real-ip")
@@ -215,13 +222,6 @@ fn client_addr_with_trust(peer: Option<SocketAddr>, headers: &HeaderMap, trust_p
         .filter(|s| !s.is_empty())
     {
         return real_ip.to_string();
-    }
-    if let Some(last) = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').rev().map(str::trim).find(|s| !s.is_empty()))
-    {
-        return last.to_string();
     }
     if let Some(addr) = peer {
         return addr.ip().to_string();
@@ -1263,6 +1263,18 @@ mod tests {
         headers.insert(
             "x-forwarded-for",
             HeaderValue::from_static("9.9.9.9, 203.0.113.42"),
+        );
+        assert_eq!(client_addr_with_trust(Some(peer), &headers, true), "203.0.113.42");
+    }
+
+    #[test]
+    fn client_addr_prefers_rightmost_xff_over_spoofed_x_real_ip() {
+        let peer: SocketAddr = "10.0.0.1:54321".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-real-ip", HeaderValue::from_static("198.51.100.99"));
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.99, 203.0.113.42"),
         );
         assert_eq!(client_addr_with_trust(Some(peer), &headers, true), "203.0.113.42");
     }

@@ -565,6 +565,8 @@ pub(crate) struct PumpCfg {
     pub voice_out: Option<String>,
     /// Value recorded in the telemetry `stream` column.
     pub stream_flag: bool,
+    /// Record `ttft_ms` on the first non-empty chunk (true for streamed/SSE/binary responses only).
+    pub record_ttft: bool,
     pub raw_request: String,
     pub rewritten_request: String,
     /// When set, the pump calls `post_response` after the transfer ends.
@@ -613,9 +615,7 @@ where
             };
             match chunk_res {
                 Ok(chunk) => {
-                    // spawn_stream_pump is only invoked for streamed responses (chat streams,
-                    // binary audio/image streams, multipart responses, and video status polls).
-                    if ttft_ms.is_none() && !chunk.is_empty() {
+                    if cfg.record_ttft && ttft_ms.is_none() && !chunk.is_empty() {
                         ttft_ms = Some(cfg.start.elapsed().as_millis() as u64);
                     }
                     total_bytes += chunk.len();
@@ -1439,7 +1439,8 @@ pub async fn proxy_json_endpoint(
                 upstream_model: decision.upstream_model.clone(),
                 voice_in: requested_voice,
                 voice_out: decision.upstream_voice.clone(),
-                stream_flag: is_stream,
+                stream_flag: is_stream || is_sse || is_binary,
+                record_ttft: true,
                 raw_request: raw_req_str,
                 rewritten_request: rewritten_req_str,
                 post: Some(Box::new((rctx, decision))),
@@ -2106,7 +2107,8 @@ pub async fn proxy_multipart_endpoint(
             upstream_model: decision.upstream_model.clone(),
             voice_in: None,
             voice_out: None,
-            stream_flag: is_sse,
+            stream_flag: is_sse || is_binary,
+            record_ttft: is_sse || is_binary,
             raw_request: raw_sum,
             rewritten_request: req_sum,
             post: Some(Box::new((rctx, decision))),
@@ -2368,6 +2370,7 @@ pub async fn handle_videos_status(
                     voice_in: None,
                     voice_out: None,
                     stream_flag: false,
+                    record_ttft: false,
                     raw_request: String::new(),
                     rewritten_request: String::new(),
                     post: Some(post),
