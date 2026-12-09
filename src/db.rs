@@ -11,8 +11,8 @@ mod schema;
 mod video_jobs;
 
 pub use models::{
-    ApiKeyRecord, Backend, ClientModelExposure, ClientProfile, ConfigSnapshot, DiscoveredModel,
-    DiscoveredVoice, DynamicSettings, ModelAlias, OwuConfig, VoiceAlias,
+    Backend, ClientModelExposure, ClientProfile, ConfigSnapshot, DiscoveredModel, DynamicSettings,
+    ModelAlias, OwuConfig, VoiceAlias,
 };
 
 use crate::auth::{generate_api_key, generate_secret_hex, hash_password};
