@@ -29,6 +29,10 @@ services:
       UEM_POLL_INTERVAL_SECONDS: "30"
       # Login attempts accepted per source address and username in one 60-second window.
       UEM_LOGIN_RATE_PER_MIN: "10"
+      # Reverse-proxy headers (X-Real-IP / rightmost X-Forwarded-For / X-Forwarded-Proto) are
+      # ignored unless UEM_TRUST_PROXY_HEADERS="1" is explicitly set.
+      # UEM_TRUST_PROXY_HEADERS: "1"
+      # UEM_COOKIE_SECURE: "1"
       # Generated admin password and admin API key are written to this file (mode 0600) on first
       # boot. Delete the file after you save the values. Set UEM_BOOTSTRAP_LOG_SECRETS="1" only
       # if you explicitly want them printed to container logs.

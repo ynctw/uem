@@ -493,4 +493,17 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn set_owu_config_rejects_unknown_client_id() {
+        let dir = std::env::temp_dir().join(format!("uem-owu-cid-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = ConfigDb::open(&dir.join("config.db")).unwrap();
+        let mut cfg = db.get_owu_config();
+        cfg.enabled = true;
+        cfg.base_url = "http://open-webui:8080".to_string();
+        cfg.client_id = Some("nonexistent-client-id".to_string());
+        assert!(db.set_owu_config(&cfg).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

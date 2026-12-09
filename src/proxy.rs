@@ -613,7 +613,9 @@ where
             };
             match chunk_res {
                 Ok(chunk) => {
-                    if cfg.stream_flag && ttft_ms.is_none() && !chunk.is_empty() {
+                    // spawn_stream_pump is only invoked for streamed responses (chat streams,
+                    // binary audio/image streams, multipart responses, and video status polls).
+                    if ttft_ms.is_none() && !chunk.is_empty() {
                         ttft_ms = Some(cfg.start.elapsed().as_millis() as u64);
                     }
                     total_bytes += chunk.len();
@@ -1003,10 +1005,12 @@ pub async fn handle_list_voices(
     };
 
     let snap = state.db.snapshot();
+    // Match DeterministicRouteResolver::resolve: any enabled backend may serve voices via
+    // voice aliases, manual_voices, or discovered_voices regardless of backend kind.
     let enabled_tts_ids: HashSet<&str> = snap
         .backends
         .iter()
-        .filter(|b| b.enabled && (b.kind == "tts" || b.kind == "generic"))
+        .filter(|b| b.enabled)
         .map(|b| b.id.as_str())
         .collect();
 
@@ -1322,32 +1326,38 @@ pub async fn proxy_json_endpoint(
     };
 
     let mut ub = state.http.post(&upstream_url).json(&payload);
-    // A non-streaming call carries a total timeout, so a wedged backend cannot pin the handler
-    // forever. A stream keeps no total body timeout, but awaits response headers with a bounded timeout.
-    if let Some(timeout) = state.nonstream_timeout.filter(|_| !is_stream) {
-        ub = ub.timeout(timeout);
-    }
     if let Some(ref k) = decision.backend_api_key {
         if !k.is_empty() {
             ub = ub.bearer_auth(k);
         }
     }
 
-    let send_res = if is_stream {
-        let hdr_timeout = state
-            .nonstream_timeout
-            .unwrap_or_else(|| Duration::from_secs(DEFAULT_HEADER_TIMEOUT_SECS));
-        match tokio::time::timeout(hdr_timeout, ub.send()).await {
+    // Bound response-header wait without attaching reqwest's total-request timeout, which would
+    // also kill streamed binary/audio (/v1/audio/speech) or implicit-SSE responses mid-transfer.
+    let nonstream_deadline = state
+        .nonstream_timeout
+        .map(|t| tokio::time::Instant::now() + t);
+    let hdr_timeout = if is_stream {
+        Some(
+            state
+                .nonstream_timeout
+                .unwrap_or_else(|| Duration::from_secs(DEFAULT_HEADER_TIMEOUT_SECS)),
+        )
+    } else {
+        state.nonstream_timeout
+    };
+    let send_res = match hdr_timeout {
+        Some(t) => match tokio::time::timeout(t, ub.send()).await {
             Ok(r) => r.map_err(|e| (format!("upstream error: {e}"), sanitize_upstream_err(&e))),
             Err(_) => Err((
                 "upstream response header timed out".to_string(),
                 "upstream backend timed out",
             )),
-        }
-    } else {
-        ub.send()
+        },
+        None => ub
+            .send()
             .await
-            .map_err(|e| (format!("upstream error: {e}"), sanitize_upstream_err(&e)))
+            .map_err(|e| (format!("upstream error: {e}"), sanitize_upstream_err(&e))),
     };
 
     let upstream_resp = match send_res {
@@ -1437,10 +1447,41 @@ pub async fn proxy_json_endpoint(
         );
     }
 
-    // Non-streaming JSON response with a hard byte cap so oversized upstream payloads cannot OOM UEM.
+    // Non-streaming JSON response with a hard byte cap and remaining nonstream_timeout budget.
     let mut body_buf = Vec::new();
     let mut body_stream = upstream_resp.bytes_stream();
-    while let Some(chunk_res) = body_stream.next().await {
+    loop {
+        let next_chunk = match nonstream_deadline {
+            Some(deadline) => match tokio::time::timeout_at(deadline, body_stream.next()).await {
+                Ok(item) => item,
+                Err(_) => {
+                    let msg = "upstream non-streaming response timed out".to_string();
+                    tracing::warn!(request_id = %req_id, backend = %decision.backend_name, "{msg}");
+                    record_error_telemetry(
+                        &state.telemetry,
+                        ts,
+                        req_id,
+                        client.name,
+                        endpoint_path,
+                        requested_model,
+                        &decision.backend_id,
+                        &decision.backend_name,
+                        decision.upstream_model,
+                        requested_voice,
+                        decision.upstream_voice,
+                        false,
+                        StatusCode::BAD_GATEWAY,
+                        start.elapsed().as_millis() as u64,
+                        msg,
+                    );
+                    return json_err(StatusCode::BAD_GATEWAY, "upstream backend timed out");
+                }
+            },
+            None => body_stream.next().await,
+        };
+        let Some(chunk_res) = next_chunk else {
+            break;
+        };
         match chunk_res {
             Ok(chunk) => {
                 if body_buf.len().saturating_add(chunk.len()) > MAX_NONSTREAM_RESPONSE_BYTES {
@@ -1897,7 +1938,27 @@ pub async fn proxy_multipart_endpoint(
             if let Some(ref mime) = ct {
                 match part.mime_str(mime) {
                     Ok(p) => part = p,
-                    Err(_) => return json_err(StatusCode::BAD_REQUEST, "invalid part mime type"),
+                    Err(_) => {
+                        let msg = "invalid part mime type";
+                        record_error_telemetry(
+                            &state.telemetry,
+                            ts,
+                            req_id,
+                            client.name,
+                            endpoint_path,
+                            requested_model,
+                            &decision.backend_id,
+                            &decision.backend_name,
+                            decision.upstream_model,
+                            None,
+                            None,
+                            false,
+                            StatusCode::BAD_REQUEST,
+                            start.elapsed().as_millis() as u64,
+                            msg.to_string(),
+                        );
+                        return json_err(StatusCode::BAD_REQUEST, msg);
+                    }
                 }
             }
             form = form.part(name.clone(), part);

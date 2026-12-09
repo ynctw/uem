@@ -6,7 +6,7 @@ use crate::db::{
     ClientModelExposure, ClientProfile, ConfigDb, DynamicSettings, ModelAlias, OwuConfig,
     VoiceAlias,
 };
-use crate::discovery::poll_all_backends;
+use crate::discovery::{prune_metrics_from_snapshot, try_poll_all_backends};
 use crate::owu::{sync_open_webui, OwuSyncError};
 use crate::proxy::AppState;
 use crate::telemetry::{
@@ -577,6 +577,7 @@ pub async fn handle_delete_backend(
     let target = id.clone();
     match on_db(&state.db, move |db| db.delete_backend(&target)).await {
         Ok(true) => {
+            prune_metrics_from_snapshot(&state.db, &state.telemetry);
             state
                 .telemetry
                 .record_audit("admin", &actor, &format!("deleted backend {id}"));
@@ -592,7 +593,12 @@ pub async fn handle_poll_now(State(state): State<Arc<AppState>>, headers: Header
         Ok(a) => a,
         Err(r) => return r,
     };
-    let changed = poll_all_backends(&state.http, &state.db, &state.telemetry).await;
+    let Some(changed) = try_poll_all_backends(&state.http, &state.db, &state.telemetry).await else {
+        return err(
+            StatusCode::CONFLICT,
+            "a discovery pass or Open WebUI sync is already running",
+        );
+    };
     let (owu_res, owu_err) = if state.db.get_owu_config().enabled {
         match sync_open_webui(&state.http, &state.db, &state.telemetry, &actor).await {
             Ok(r) => (Some(r), None),

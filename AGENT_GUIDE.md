@@ -162,8 +162,10 @@ The Prometheus surface reports the state of the scratch pipeline:
 - `uem_scratch_body_bytes` — bytes currently held by captured bodies.
 
 UEM logs a failed write at most once per 60 seconds and counts every failure. Flush reads the
-unflushed rows in batches of 2,000 and moves at most 200,000 rows per run. A failed flush retries
-after 60 seconds instead of waiting for a whole interval.
+unflushed rows in batches of 2,000 and moves at most 200,000 rows per pass, setting
+`truncated: true` when more rows remain. When truncated, the periodic loop schedules an immediate
+1-second follow-up pass and `SIGTERM` shutdown loops until drained (within the 12-second flush
+budget). A failed flush retries after 60 seconds instead of waiting for a whole interval.
 
 ## Voice access rule
 
@@ -224,10 +226,11 @@ flags the operator typed on top. A rerun therefore never resets a flag the opera
 - `POST /api/auth/password` changes the password of the account the caller authenticated as. A session
   cannot point at another username; such a request gets `403`. A caller with an admin key must send
   `username`.
-- Login attempts are limited per source address and username. `UEM_LOGIN_RATE_PER_MIN` (default `10`)
-  sets the number of attempts per 60-second window. A full window gets `429` with `Retry-After`. UEM
-  reads the source address from `X-Forwarded-For` when that header is present, otherwise from the
-  socket. Set that header only on a proxy you control.
+- Login attempts are limited both per `(source address, username)` (`UEM_LOGIN_RATE_PER_MIN`,
+  default `10` per 60s) and per source IP (`3x` that limit). A full window gets `429` with
+  `Retry-After`. UEM uses the real socket peer IP by default; set `UEM_TRUST_PROXY_HEADERS=1` behind
+  a reverse proxy to honor `X-Real-IP` or the rightmost `X-Forwarded-For` entry (and `X-Forwarded-Proto: https`
+  for the `Secure` session cookie attribute, or set `UEM_COOKIE_SECURE=1` directly).
 - Login also caps concurrent password verifications at four. A caller that waits more than 5 seconds
   for a slot gets `503`.
 - Request body limits differ per route group. `/v1/audio/transcriptions` and `/v1/images/edits` accept
@@ -246,8 +249,8 @@ flags the operator typed on top. A rerun therefore never resets a flag the opera
   WebUI writers reload the snapshot, so `get_owu_config` stays lock-free and current.
 - One pass runs at a time. `POLL_GATE` guards a full discovery cycle, a single-backend poll, and an
   Open WebUI sync. A trigger that finds the gate busy skips its own work and logs one `DEBUG` line.
-  A skipped timer cycle runs again on the next interval. An explicit `POST /api/admin/owu/sync` that
-  finds the gate busy answers `409`. The same call answers `400` when Open WebUI sync is disabled or
+  A skipped timer cycle runs again on the next interval. Explicit `POST /api/admin/poll` and
+  `POST /api/admin/owu/sync` calls that find the gate busy answer `409`. The same call answers `400` when Open WebUI sync is disabled or
   `base_url` / `api_key` are not configured. A remote failure answers `502`.
 - A discovery cycle reads the stored model list from the snapshot once. It does not query SQLite per
   backend.

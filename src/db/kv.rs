@@ -113,6 +113,25 @@ impl ConfigDb {
             return Err("Open WebUI base_url must start with http:// or https://".to_string());
         }
         let conn = self.lock_conn()?;
+        let clean_client_id = incoming
+            .client_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(ref cid) = clean_client_id {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM client_profiles WHERE id = ?1)",
+                    params![cid],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|v| v != 0)
+                .unwrap_or(false);
+            if !exists {
+                return Err(format!("Open WebUI client_id '{cid}' not found"));
+            }
+        }
         let existing = Self::read_owu_config_locked(&conn);
         let final_key = if incoming.clear_api_key {
             String::new()
@@ -127,12 +146,7 @@ impl ConfigDb {
             has_api_key: !final_key.is_empty(),
             api_key: final_key,
             clear_api_key: false,
-            client_id: incoming
-                .client_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
+            client_id: clean_client_id,
             compact_ratio: incoming.compact_ratio.clamp(0.1, 1.0),
             sync_capabilities: incoming.sync_capabilities,
             last_sync_at: incoming.last_sync_at.clone().or(existing.last_sync_at),

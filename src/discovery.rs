@@ -317,27 +317,8 @@ async fn probe_tts_voices(client: &Client, backend: &Backend) -> Option<Vec<Stri
     None
 }
 
-/// Polls all configured backends concurrently, reloads the snapshot once, and prunes stale Prometheus gauges.
-/// Skips the pass when another discovery pass or Open WebUI sync already holds the gate.
-pub async fn poll_all_backends(client: &Client, db: &ConfigDb, telemetry: &TelemetryStore) -> bool {
-    let Ok(_gate) = POLL_GATE.try_lock() else {
-        tracing::debug!("discovery pass already running; skipped this cycle");
-        return false;
-    };
-    // Read the stored state from the lock-free snapshot instead of querying SQLite per backend.
-    let snap = db.snapshot();
-    let futs = snap
-        .backends
-        .iter()
-        .map(|b| poll_backend_inner(client, db, telemetry, b, &snap.discovered_models));
-    let results = join_all(futs).await;
-    let any_changed = results.into_iter().any(|c| c);
-
-    // Single snapshot reload for the entire poll cycle
-    let db_c = db.clone();
-    let _ = tokio::task::spawn_blocking(move || db_c.reload_snapshot()).await;
-
-    // Prune deleted backends / unloaded models from Prometheus gauges
+/// Prunes Prometheus gauges and idle series against the current config snapshot.
+pub fn prune_metrics_from_snapshot(db: &ConfigDb, telemetry: &TelemetryStore) {
     let snap = db.snapshot();
     let backend_name_by_id: HashMap<&str, &str> = snap
         .backends
@@ -362,8 +343,41 @@ pub async fn poll_all_backends(client: &Client, db: &ConfigDb, telemetry: &Telem
     let live_backend_names: HashSet<String> =
         snap.backends.iter().map(|b| b.name.clone()).collect();
     telemetry.prune_metrics(&live_backends, &live_models, &live_backend_names);
+}
 
-    any_changed
+/// Polls all configured backends concurrently, reloads the snapshot once, and prunes stale
+/// Prometheus gauges. Returns `None` when another discovery pass or Open WebUI sync holds the gate.
+pub async fn try_poll_all_backends(
+    client: &Client,
+    db: &ConfigDb,
+    telemetry: &TelemetryStore,
+) -> Option<bool> {
+    let Ok(_gate) = POLL_GATE.try_lock() else {
+        tracing::debug!("discovery pass already running; skipped this cycle");
+        return None;
+    };
+    // Read the stored state from the lock-free snapshot instead of querying SQLite per backend.
+    let snap = db.snapshot();
+    let futs = snap
+        .backends
+        .iter()
+        .map(|b| poll_backend_inner(client, db, telemetry, b, &snap.discovered_models));
+    let results = join_all(futs).await;
+    let any_changed = results.into_iter().any(|c| c);
+
+    // Single snapshot reload for the entire poll cycle
+    let db_c = db.clone();
+    let _ = tokio::task::spawn_blocking(move || db_c.reload_snapshot()).await;
+
+    prune_metrics_from_snapshot(db, telemetry);
+    Some(any_changed)
+}
+
+/// Polls all configured backends concurrently, returning `false` if skipped because the gate is busy.
+pub async fn poll_all_backends(client: &Client, db: &ConfigDb, telemetry: &TelemetryStore) -> bool {
+    try_poll_all_backends(client, db, telemetry)
+        .await
+        .unwrap_or(false)
 }
 
 /// Builds the normalized OpenRouter/OpenAI-extended model object for `/v1/models`.
