@@ -173,6 +173,48 @@ pub struct DynamicSettings {
     pub poll_interval_seconds: u64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LoggingStorageConfig {
+    #[serde(default)]
+    pub logging_enabled: bool,
+    #[serde(default)]
+    pub scratch_path: String,
+    #[serde(default)]
+    pub log_path: String,
+    #[serde(default)]
+    pub scratch_verified_path: Option<String>,
+    #[serde(default)]
+    pub scratch_verified_resolved: Option<String>,
+    #[serde(default)]
+    pub scratch_verified_fs: Option<String>,
+    #[serde(default)]
+    pub scratch_verified_at: Option<String>,
+    #[serde(default)]
+    pub log_verified_path: Option<String>,
+    #[serde(default)]
+    pub log_verified_resolved: Option<String>,
+    #[serde(default)]
+    pub log_verified_fs: Option<String>,
+    #[serde(default)]
+    pub log_verified_at: Option<String>,
+}
+
+impl LoggingStorageConfig {
+    pub fn scratch_is_verified(&self) -> bool {
+        let cur = self.scratch_path.trim();
+        !cur.is_empty() && self.scratch_verified_path.as_deref() == Some(cur)
+    }
+
+    pub fn log_is_verified(&self) -> bool {
+        let cur = self.log_path.trim();
+        !cur.is_empty() && self.log_verified_path.as_deref() == Some(cur)
+    }
+
+    pub fn both_verified(&self) -> bool {
+        self.scratch_is_verified() && self.log_is_verified()
+    }
+}
+
 /// Lock-free, pre-indexed in-memory snapshot for the inference hot path
 /// (zero SQLite queries and zero per-request HashMap allocations per /v1/* request).
 #[derive(Debug, Clone)]

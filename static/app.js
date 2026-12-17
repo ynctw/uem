@@ -1,6 +1,6 @@
 let sse = null;
 const MAX_LIVE_ITEMS = 100;
-const cache = { backends: [], aliases: [], voices: [], clients: [], exposures: [] };
+const cache = { backends: [], aliases: [], voices: [], clients: [], exposures: [], modules: [], storage: null };
 let lastSettings = {};
 // Catalogue defaults come from /api/admin/status so the GUI cannot drift from the server.
 let serverDefaults = {};
@@ -83,13 +83,13 @@ document.querySelectorAll('#tabs button').forEach(btn => {
   });
 });
 
-// Delegated table action handler (zero inline onclick -> prevents DOM XSS)
+// Delegated table and module card action handler (zero inline onclick -> strict CSP)
 document.body.addEventListener('click', (ev) => {
   const btn = ev.target.closest('button[data-action]');
   if (!btn) return;
   const act = btn.dataset.action;
   const id = btn.dataset.id;
-  if (act === 'del-backend') runSafe(async () => { await api('/api/admin/backends/' + encodeURIComponent(id), { method:'DELETE' }); await refreshAll(); }, 'Backend deleted');
+  if (act === 'del-backend') runSafe(async () => { await api('/api/admin/backends/' + encodeURIComponent(id), { method:'DELETE' }); await refreshAll(); }, 'Endpoint deleted');
   else if (act === 'edit-backend') {
     const b = cache.backends.find(x => x.id === id);
     if (!b) return;
@@ -101,7 +101,7 @@ document.body.addEventListener('click', (ev) => {
     document.getElementById('bClearKey').checked = false;
     document.getElementById('bVoices').value = (b.manual_voices || []).join(',');
     document.getElementById('bEnabled').checked = !!b.enabled;
-    toast('Loaded backend "' + b.name + '" for editing', true);
+    toast('Loaded endpoint "' + b.name + '" for editing', true);
   } else if (act === 'del-alias') runSafe(async () => { await api('/api/admin/aliases/' + encodeURIComponent(id), { method:'DELETE' }); await refreshAll(); }, 'Alias deleted');
   else if (act === 'edit-alias') {
     const a = cache.aliases.find(x => x.id === id);
@@ -160,6 +160,7 @@ document.body.addEventListener('click', (ev) => {
     toast('Loaded exposure "' + e.model_name + '" for editing', true);
   } else if (act === 'revoke-key') runSafe(async () => { await api('/api/admin/keys/' + encodeURIComponent(id), { method:'DELETE' }); await refreshAll(); }, 'Key revoked');
   else if (act === 'view-body') runSafe(async () => { await viewBody(id); });
+  else if (act === 'save-pcm') runSafe(async () => { await savePcmModule(id); }, 'Saved module settings');
 });
 
 document.getElementById('btnResetBackend').addEventListener('click', () => {
@@ -202,7 +203,6 @@ document.getElementById('btnResetExposure').addEventListener('click', () => {
   document.getElementById('eEnabled').checked = true;
 });
 
-// One failed panel must not blank the whole GUI. Each fetch keeps its own data and error slot.
 async function loadPanel(name, promise, fallback) {
   try {
     return { name, data: await promise, error: '' };
@@ -216,8 +216,6 @@ function panelErrors(list) {
   return bad.length ? 'Failed: ' + bad.map(l => l.name + ' (' + l.error + ')').join('; ') : '';
 }
 
-// One entry per dynamic select: id, option builder, and the escape value that restores typing.
-// The sentinel option makes browsers fire 'change' when the form resets.
 function fkSelects() {
   const backOpts = () => cache.backends.map(b => ({ v: b.id, t: b.name + ' — ' + b.id }));
   const clientOpts = () => cache.clients.map(c => ({ v: c.id, t: c.name + ' — ' + c.id }));
@@ -228,7 +226,7 @@ function fkSelects() {
     { id: 'eClient', opts: clientOpts, blank: 'client id…' },
     { id: 'eBackend', opts: backOpts, blank: 'no pin', extra: { v: '', t: 'no pin' } },
     { id: 'expClientFilter', opts: clientOpts, blank: 'all clients', extra: { v: '', t: 'all clients' } },
-    { id: 'kClientId', opts: clientOpts, blank: 'client id…' },
+    { id: 'kClientId', opts: clientOpts, blank: 'client id…', extra: { v: '', t: 'select client…' } },
   ];
 }
 
@@ -261,10 +259,10 @@ function renderFkSelects() {
       opt.textContent = o.t;
       el.appendChild(opt);
     }
-    const esc = document.createElement('option');
-    esc.value = s.blank;
-    esc.textContent = 'custom id… (' + s.blank + ')';
-    el.appendChild(esc);
+    const escOpt = document.createElement('option');
+    escOpt.value = s.blank;
+    escOpt.textContent = 'custom id… (' + s.blank + ')';
+    el.appendChild(escOpt);
     if (cur) {
       setFkValue(el, cur);
     } else if (s.extra) {
@@ -273,8 +271,6 @@ function renderFkSelects() {
   }
 }
 
-// A select swapped to its sentinel becomes a free-text input, so an id the GUI has not
-// cached (created elsewhere, just now) stays enterable.
 function installFkEscape() {
   const sentinel = Symbol('fkEscape');
   const swap = (ev) => {
@@ -308,32 +304,231 @@ function installFkEscape() {
   document.body.addEventListener('focusout', restore, true);
 }
 
+// ---- Per-client Modules rendering ----
+function renderPcmModules(modData) {
+  document.getElementById('pcmDirLabel').textContent = modData.modules_dir || '/data/modules';
+  const errs = modData.errors || [];
+  const errEl = document.getElementById('pcmErrors');
+  if (errs.length) {
+    errEl.innerHTML = errs.map(e => `<div class="mono">${esc(e.file_name)}: ${esc(e.error)}</div>`).join('');
+    errEl.classList.remove('hidden');
+  } else {
+    errEl.innerHTML = '';
+    errEl.classList.add('hidden');
+  }
+
+  const all = modData.modules || [];
+  cache.modules = all;
+
+  // Apply optional built-in OWU manifest metadata overrides if present
+  const owuOverride = all.find(m => m.manifest && m.manifest.builtin === 'owu');
+  document.getElementById('owuCardTitle').textContent = owuOverride ? owuOverride.manifest.name : 'Open WebUI Sync';
+  document.getElementById('owuCardDesc').textContent = (owuOverride && owuOverride.manifest.description)
+    ? owuOverride.manifest.description
+    : 'Syncs live model context lengths and capabilities into Open WebUI.';
+
+  const customMods = all.filter(m => !(m.manifest && m.manifest.builtin === 'owu'));
+  const grid = document.getElementById('pcmCustomGrid');
+  if (!customMods.length) {
+    grid.innerHTML = `<div class="card"><span class="muted">No custom JSON module files found in <span class="mono">${esc(modData.modules_dir || '/data/modules')}</span>. Drop a <span class="mono">.json</span> module manifest there and click <strong>Refresh Modules</strong>.</span></div>`;
+    return;
+  }
+
+  grid.innerHTML = customMods.map(item => {
+    const m = item.manifest;
+    const vals = item.values || {};
+    const secrets = new Set(item.has_secrets || []);
+    const tags = (m.tags || []).map(t => `<span class="pill info">${esc(t)}</span>`).join(' ');
+    const fieldsHtml = (m.fields || []).map(f => {
+      const fid = `pcm:${esc(m.id)}:${esc(f.key)}`;
+      const cur = vals[f.key];
+      const desc = f.description ? `<span class="muted">${esc(f.description)}</span>` : '';
+      if (f.type === 'boolean') {
+        return `<div class="pcm-field"><label><input type="checkbox" data-pcm-mod="${esc(m.id)}" data-pcm-key="${esc(f.key)}" data-pcm-type="boolean" ${cur ? 'checked' : ''} /> ${esc(f.label)}</label>${desc}</div>`;
+      }
+      if (f.type === 'select') {
+        const opts = (f.options || []).map(o => `<option value="${esc(o)}" ${cur === o ? 'selected' : ''}>${esc(o)}</option>`).join('');
+        return `<div class="pcm-field"><label for="${fid}">${esc(f.label)}</label><select id="${fid}" data-pcm-mod="${esc(m.id)}" data-pcm-key="${esc(f.key)}" data-pcm-type="select">${opts}</select>${desc}</div>`;
+      }
+      if (f.type === 'textarea' || f.type === 'json') {
+        const textVal = f.type === 'json' ? (cur !== undefined ? JSON.stringify(cur, null, 2) : '{}') : (cur ?? '');
+        return `<div class="pcm-field"><label for="${fid}">${esc(f.label)}</label><textarea id="${fid}" rows="3" class="${f.type === 'json' ? 'mono' : ''}" placeholder="${esc(f.placeholder || '')}" data-pcm-mod="${esc(m.id)}" data-pcm-key="${esc(f.key)}" data-pcm-type="${esc(f.type)}">${esc(textVal)}</textarea>${desc}</div>`;
+      }
+      if (f.type === 'password') {
+        const ph = secrets.has(f.key) ? 'Stored (leave blank to keep)' : (f.placeholder || '');
+        return `<div class="pcm-field"><label for="${fid}">${esc(f.label)}</label>
+          <div class="row" style="margin-bottom:0">
+            <input id="${fid}" type="password" placeholder="${esc(ph)}" style="flex:1" data-pcm-mod="${esc(m.id)}" data-pcm-key="${esc(f.key)}" data-pcm-type="password" />
+            <label><input type="checkbox" data-pcm-clear-mod="${esc(m.id)}" data-pcm-clear-key="${esc(f.key)}" /> Clear</label>
+          </div>${desc}</div>`;
+      }
+      const itype = f.type === 'number' ? 'number' : 'text';
+      return `<div class="pcm-field"><label for="${fid}">${esc(f.label)}</label><input id="${fid}" type="${itype}" value="${esc(cur ?? '')}" placeholder="${esc(f.placeholder || '')}" data-pcm-mod="${esc(m.id)}" data-pcm-key="${esc(f.key)}" data-pcm-type="${esc(f.type)}" />${desc}</div>`;
+    }).join('');
+    const notesHtml = m.notes ? `<div class="muted" style="margin-top:6px">${esc(m.notes)}</div>` : '';
+    const clientBadge = m.client_id ? `<span class="pill info mono">client: ${esc(m.client_id)}</span>` : '';
+    return `<div class="card" data-pcm-card="${esc(m.id)}">
+      <div class="row" style="justify-content:space-between; margin-bottom:6px">
+        <h2 style="margin:0">${esc(m.name)}</h2>
+        <div>${enPill(m.enabled)} ${clientBadge} ${tags}</div>
+      </div>
+      <div class="muted" style="margin-bottom:10px">${esc(m.description || '')} <span class="mono">(${esc(item.file_name)})</span></div>
+      ${fieldsHtml || '<div class="muted">No configurable fields defined in manifest.</div>'}
+      ${(m.fields && m.fields.length) ? `<div class="row" style="margin-top:8px; margin-bottom:0"><button class="btn" data-action="save-pcm" data-id="${esc(m.id)}">Save ${esc(m.name)}</button></div>` : ''}
+      ${notesHtml}
+    </div>`;
+  }).join('');
+}
+
+async function savePcmModule(modId) {
+  const card = document.querySelector(`[data-pcm-card="${CSS.escape(modId)}"]`);
+  if (!card) return;
+  const values = {};
+  const clear_fields = [];
+  card.querySelectorAll('[data-pcm-key]').forEach(el => {
+    const key = el.dataset.pcmKey;
+    const type = el.dataset.pcmType;
+    if (type === 'boolean') values[key] = el.checked;
+    else if (type === 'number') {
+      const raw = el.value.trim();
+      if (raw === '') {
+        clear_fields.push(key);
+      } else {
+        const n = Number(raw);
+        if (!Number.isFinite(n)) throw new Error(key + ': enter a valid number');
+        values[key] = n;
+      }
+    } else if (type === 'json') {
+      const raw = el.value.trim();
+      try {
+        values[key] = JSON.parse(raw || '{}');
+      } catch (e) {
+        throw new Error(key + ': invalid JSON (' + e.message + ')');
+      }
+    } else if (type === 'password') {
+      if (el.value !== '') values[key] = el.value;
+    } else {
+      values[key] = el.value;
+    }
+  });
+  card.querySelectorAll('[data-pcm-clear-key]').forEach(el => {
+    if (el.checked) clear_fields.push(el.dataset.pcmClearKey);
+  });
+  await api('/api/admin/modules/' + encodeURIComponent(modId) + '/settings', {
+    method: 'POST',
+    body: JSON.stringify({ values, clear_fields })
+  });
+  await refreshAll();
+}
+
+// ---- Storage verification UI (UEM Administration) ----
+function computeStorageVerification(st) {
+  const curScratch = document.getElementById('stScratchPath').value.trim();
+  const curLog = document.getElementById('stLogPath').value.trim();
+  const scratchOk = !!curScratch && st?.scratch_verified_path === curScratch;
+  const logOk = !!curLog && st?.log_verified_path === curLog;
+  return { scratchOk, logOk };
+}
+
+function renderStorageState(st, opts = {}) {
+  cache.storage = st;
+  const sp = document.getElementById('stScratchPath');
+  const lp = document.getElementById('stLogPath');
+  if (opts.force || (!sp.dataset.dirty && document.activeElement !== sp)) {
+    sp.value = st.scratch_path || '';
+    delete sp.dataset.dirty;
+  }
+  if (opts.force || (!lp.dataset.dirty && document.activeElement !== lp)) {
+    lp.value = st.log_path || '';
+    delete lp.dataset.dirty;
+  }
+  const { scratchOk, logOk } = computeStorageVerification(st);
+  updateStorageBadges(scratchOk, logOk, st.logging_enabled, st);
+}
+
+function updateStorageBadges(scratchOk, logOk, enabled, st) {
+  const spPill = document.getElementById('stScratchPill');
+  const lpPill = document.getElementById('stLogPill');
+  const cb = document.getElementById('stLoggingEnabled');
+  const meta = document.getElementById('stStorageMeta');
+
+  spPill.textContent = scratchOk ? ('Verified (' + (st?.scratch_verified_fs || 'ok') + ')') : 'Untested';
+  spPill.className = 'pill ' + (scratchOk ? 'ok' : 'warn');
+  lpPill.textContent = logOk ? ('Verified (' + (st?.log_verified_fs || 'ok') + ')') : 'Untested';
+  lpPill.className = 'pill ' + (logOk ? 'ok' : 'warn');
+
+  const both = !!(scratchOk && logOk);
+  cb.disabled = !both;
+  cb.checked = both && !!enabled;
+  if (st && st.active_logging_enabled && st.active_paths) {
+    meta.textContent = 'Active: scratch=' + st.active_paths.scratch_dir + ', logs=' + st.active_paths.log_dir;
+  } else if (st && st.logging_enabled && !st.active_logging_enabled) {
+    meta.textContent = 'Warning: logging was enabled in config, but is paused (network mount unavailable on boot). Re-test both paths and click Apply.';
+  } else if (!both) {
+    meta.textContent = 'Test both network locations green to unlock logging.';
+  } else {
+    meta.textContent = 'Both locations verified. Check Enable Logging and click Apply.';
+  }
+}
+
+document.getElementById('stScratchPath').addEventListener('input', (ev) => {
+  ev.target.dataset.dirty = '1';
+  const st = cache.storage || {};
+  const { scratchOk, logOk } = computeStorageVerification(st);
+  updateStorageBadges(scratchOk, logOk, scratchOk && logOk && st.logging_enabled, st);
+});
+document.getElementById('stLogPath').addEventListener('input', (ev) => {
+  ev.target.dataset.dirty = '1';
+  const st = cache.storage || {};
+  const { scratchOk, logOk } = computeStorageVerification(st);
+  updateStorageBadges(scratchOk, logOk, scratchOk && logOk && st.logging_enabled, st);
+});
+
 async function refreshAll() {
-  const [st, bk, al, va, cl, ks] = await Promise.all([
+  const [st, bk, al, va, cl, ks, md, sg] = await Promise.all([
     loadPanel('status', api('/api/admin/status'), {}),
     loadPanel('backends', api('/api/admin/backends'), {}),
     loadPanel('aliases', api('/api/admin/aliases'), {}),
     loadPanel('voice aliases', api('/api/admin/voice-aliases'), {}),
     loadPanel('clients', api('/api/admin/clients'), {}),
     loadPanel('keys', api('/api/admin/keys'), {}),
+    loadPanel('modules', api('/api/admin/modules'), { modules: [], errors: [] }),
+    loadPanel('storage', api('/api/admin/storage'), {}),
   ]);
   cache.backends = bk.data.backends || [];
   cache.aliases = al.data.aliases || [];
   cache.voices = va.data.voice_aliases || [];
   cache.clients = cl.data.clients || [];
   cache.exposures = cl.data.exposures || [];
-  const loadErr = panelErrors([st, bk, al, va, cl, ks]);
+  const loadErr = panelErrors([st, bk, al, va, cl, ks, md, sg]);
   renderFkSelects();
+
+  // Overview KPIs
+  document.getElementById('kpiBackends').textContent =
+    (st.data.healthy_backends_count ?? 0) + ' / ' + (st.data.backends_count ?? 0);
+  document.getElementById('kpiModels').textContent = st.data.discovered_models_count ?? 0;
+  document.getElementById('kpiAliases').textContent =
+    (st.data.aliases_count ?? 0) + ' / ' + (st.data.voice_aliases_count ?? 0);
+  document.getElementById('kpiClients').textContent = st.data.clients_count ?? 0;
+  document.getElementById('kpiModules').textContent = (st.data.modules_count ?? 0) + ' (+ OWU)';
+  document.getElementById('kpiLogging').innerHTML = st.data.logging_enabled
+    ? '<span class="pill ok">ENABLED</span>'
+    : '<span class="pill warn">DISABLED</span>';
+  const owu = st.data.owu || {};
+  document.getElementById('kpiOwu').innerHTML = owu.enabled
+    ? '<span class="pill ok">ON</span>'
+    : '<span class="pill err">OFF</span>';
 
   document.getElementById('statusPre').textContent =
     (st.error ? 'Status fetch failed: ' + st.error + '\n\n' : '') + JSON.stringify(st.data, null, 2);
   const banner = document.getElementById('loadErr');
   banner.textContent = loadErr;
   banner.classList.toggle('hidden', !loadErr);
-  const owu = st.data.owu || {};
+
   const sett = st.data.settings || {};
   if (!st.error) lastSettings = sett;
   if (st.data.defaults) serverDefaults = st.data.defaults;
+
   document.getElementById('owuEnabled').checked = !!owu.enabled;
   document.getElementById('owuCaps').checked = !!owu.sync_capabilities;
   document.getElementById('owuClearKey').checked = false;
@@ -343,10 +538,17 @@ async function refreshAll() {
   document.getElementById('owuRatio').value = owu.compact_ratio || 1.0;
   setFkValue(document.getElementById('owuClient'), owu.client_id || '');
   document.getElementById('owuMsg').textContent = owu.last_sync_status ? ('Last sync: ' + owu.last_sync_status + ' (' + (owu.last_sync_at || '') + ')') : '';
+
   document.getElementById('setCapture').checked = !!sett.global_capture_bodies;
   document.getElementById('setFlush').value = sett.flush_interval_minutes ?? '';
   document.getElementById('setArchive').value = sett.archive_after_days ?? '';
   document.getElementById('setPoll').value = sett.poll_interval_seconds ?? '';
+
+  document.getElementById('logsDisabledBanner').classList.toggle('hidden', !!st.data.logging_enabled);
+  document.getElementById('btnFlush').disabled = !st.data.logging_enabled;
+
+  renderPcmModules(md.data || {});
+  if (!sg.error && sg.data) renderStorageState(sg.data);
 
   document.getElementById('backendsTbody').innerHTML = cache.backends.map(b => `<tr>
     <td><strong>${esc(b.name)}</strong></td><td><span class="pill info">${esc(b.kind)}</span></td>
@@ -392,9 +594,19 @@ async function refreshAll() {
 
   renderExposures();
 
-  document.getElementById('keysTbody').innerHTML = (ks.data.keys || []).map(k => `<tr>
-    <td>${esc(k.name)}</td><td><span class="pill info">${esc(k.role)}</span></td>
-    <td class="mono">${esc(k.key_prefix)}...</td><td class="mono">${esc(k.client_id || '-')}</td>
+  // Split API keys cleanly: client keys -> Client Profiles, admin keys -> UEM Administration
+  const allKeys = ks.data.keys || [];
+  const clientKeys = allKeys.filter(k => k.role === 'client');
+  const adminKeys = allKeys.filter(k => k.role === 'admin');
+
+  document.getElementById('clientKeysTbody').innerHTML = clientKeys.map(k => `<tr>
+    <td>${esc(k.name)}</td><td class="mono">${esc(k.key_prefix)}...</td>
+    <td class="mono">${esc(k.client_id || '-')}</td>
+    <td class="muted">${esc(k.last_used_at || 'never')}</td>
+    <td><button class="btn danger sm" data-action="revoke-key" data-id="${esc(k.id)}">Revoke</button></td></tr>`).join('');
+
+  document.getElementById('adminKeysTbody').innerHTML = adminKeys.map(k => `<tr>
+    <td>${esc(k.name)}</td><td class="mono">${esc(k.key_prefix)}...</td>
     <td class="muted">${esc(k.last_used_at || 'never')}</td>
     <td><button class="btn danger sm" data-action="revoke-key" data-id="${esc(k.id)}">Revoke</button></td></tr>`).join('');
 }
@@ -407,12 +619,56 @@ document.getElementById('btnLogout').addEventListener('click', () => runSafe(asy
 document.getElementById('btnPoll').addEventListener('click', () => runSafe(async () => {
   const r = await api('/api/admin/poll', { method:'POST' });
   await refreshAll();
-  if (r.owu_sync_error) toast('Polled backends, but OWU sync failed: ' + r.owu_sync_error, false);
-  else toast('Polled all backends', true);
+  if (r.owu_sync_error) toast('Polled endpoints, but OWU sync failed: ' + r.owu_sync_error, false);
+  else toast('Polled all endpoints', true);
 }));
 document.getElementById('btnFlush').addEventListener('click', () => runSafe(async () => {
   const r = await api('/api/admin/flush', { method:'POST' });
   toast('Flushed ' + r.flushed_requests + ' reqs, archived ' + r.archived_files + ' files', true);
+}));
+
+document.getElementById('btnRefreshModules').addEventListener('click', () => runSafe(async () => {
+  const r = await api('/api/admin/modules/refresh', { method: 'POST' });
+  renderPcmModules(r);
+  await refreshAll();
+  const nErr = (r.errors || []).length;
+  toast('Refreshed modules (' + (r.modules || []).length + ' loaded' + (nErr ? ', ' + nErr + ' errors' : '') + ')', nErr === 0);
+}));
+
+document.getElementById('btnTestScratch').addEventListener('click', () => runSafe(async () => {
+  const path = document.getElementById('stScratchPath').value.trim();
+  const r = await api('/api/admin/storage/test', {
+    method: 'POST',
+    body: JSON.stringify({ target: 'scratch', path })
+  });
+  delete document.getElementById('stScratchPath').dataset.dirty;
+  if (r.storage) renderStorageState(r.storage);
+  toast('Scratch verified (' + r.fs_type + ' -> ' + r.resolved_path + ')', true);
+}));
+
+document.getElementById('btnTestLogs').addEventListener('click', () => runSafe(async () => {
+  const path = document.getElementById('stLogPath').value.trim();
+  const r = await api('/api/admin/storage/test', {
+    method: 'POST',
+    body: JSON.stringify({ target: 'logs', path })
+  });
+  delete document.getElementById('stLogPath').dataset.dirty;
+  if (r.storage) renderStorageState(r.storage);
+  toast('Log storage verified (' + r.fs_type + ' -> ' + r.resolved_path + ')', true);
+}));
+
+document.getElementById('btnSaveStorage').addEventListener('click', () => runSafe(async () => {
+  const r = await api('/api/admin/storage', {
+    method: 'POST',
+    body: JSON.stringify({
+      scratch_path: document.getElementById('stScratchPath').value.trim(),
+      log_path: document.getElementById('stLogPath').value.trim(),
+      logging_enabled: document.getElementById('stLoggingEnabled').checked
+    })
+  });
+  renderStorageState(r, { force: true });
+  await refreshAll();
+  toast(r.logging_enabled ? 'Logging & Scratch enabled' : 'Logging & Scratch disabled', true);
 }));
 
 document.getElementById('btnSaveOwu').addEventListener('click', () => runSafe(async () => {
@@ -454,8 +710,6 @@ document.body.addEventListener('change', (ev) => {
 });
 
 document.getElementById('btnSaveSettings').addEventListener('click', () => runSafe(async () => {
-  // Every field is required by the server. An emptied box falls back to the stored value, so
-  // an accidental select-all-and-delete cannot send 0.
   const numOr = (id, fallback) => {
     const raw = document.getElementById(id).value.trim();
     const n = raw === '' ? Number(fallback) : Number(raw);
@@ -495,7 +749,7 @@ document.getElementById('btnAddBackend').addEventListener('click', () => runSafe
   document.getElementById('bKey').value = '';
   document.getElementById('bClearKey').checked = false;
   await refreshAll();
-}, 'Saved backend'));
+}, 'Saved endpoint'));
 
 document.getElementById('btnAddAlias').addEventListener('click', () => runSafe(async () => {
   await api('/api/admin/aliases', { method:'POST', body: JSON.stringify({
@@ -531,8 +785,6 @@ document.getElementById('btnAddClient').addEventListener('click', () => runSafe(
     default_params: JSON.parse(document.getElementById('cDefaults').value || '{}'),
     enabled: document.getElementById('cEnabled').checked, created_at: ''
   };
-  // An untouched empty box sends no key, and the server keeps the stored description.
-  // A deliberately emptied box (edited) sends "" and clears it.
   if (desc || descInput.dataset.pristine !== '1') profile.description = desc;
   await api('/api/admin/clients', { method:'POST', body: JSON.stringify(profile) });
   document.getElementById('cId').value = '';
@@ -556,28 +808,41 @@ document.getElementById('btnAddExposure').addEventListener('click', () => runSaf
   await refreshAll();
 }, 'Saved client exposure'));
 
-document.getElementById('btnCreateKey').addEventListener('click', () => runSafe(async () => {
+document.getElementById('btnCreateClientKey').addEventListener('click', () => runSafe(async () => {
+  const clientId = document.getElementById('kClientId').value.trim();
+  if (!clientId || clientId === 'client id…') throw new Error('Select a Client Profile for the client key');
   const r = await api('/api/admin/keys', { method:'POST', body: JSON.stringify({
-    name: document.getElementById('kName').value, role: document.getElementById('kRole').value,
-    client_id: document.getElementById('kClientId').value.trim() || null
+    name: document.getElementById('ckName').value, role: 'client', client_id: clientId
   })});
-  document.getElementById('newKeyVal').textContent = r.key;
-  document.getElementById('newKeyBox').classList.remove('hidden');
+  document.getElementById('newClientKeyVal').textContent = r.key;
+  document.getElementById('newClientKeyBox').classList.remove('hidden');
+  document.getElementById('ckName').value = '';
   await refreshAll();
-}, 'Generated API key'));
+}, 'Generated client API key'));
+
+document.getElementById('btnCreateAdminKey').addEventListener('click', () => runSafe(async () => {
+  const r = await api('/api/admin/keys', { method:'POST', body: JSON.stringify({
+    name: document.getElementById('akName').value, role: 'admin', client_id: null
+  })});
+  document.getElementById('newAdminKeyVal').textContent = r.key;
+  document.getElementById('newAdminKeyBox').classList.remove('hidden');
+  document.getElementById('akName').value = '';
+  await refreshAll();
+}, 'Generated UEM admin token'));
 
 document.getElementById('btnRefreshLogs').addEventListener('click', () => runSafe(loadLogs));
 async function loadLogs() {
   const cf = document.getElementById('logClientFilter').value.trim();
   const r = await api('/api/admin/logs?limit=100' + (cf ? '&client=' + encodeURIComponent(cf) : ''));
-  document.getElementById('reqLogsTbody').innerHTML = r.requests.map(x => `<tr>
+  document.getElementById('logsDisabledBanner').classList.toggle('hidden', !!r.logging_enabled);
+  document.getElementById('reqLogsTbody').innerHTML = (r.requests || []).map(x => `<tr>
     <td class="muted">${esc(x.ts)}</td><td>${esc(x.client_name)}</td><td class="mono">${esc(x.endpoint)}</td>
     <td class="mono">${esc(x.requested_model)} &rarr; ${esc(x.upstream_model)}</td>
     <td><span class="pill ${x.status < 400 ? 'ok' : 'err'}">${x.status}</span></td>
     <td class="mono">${x.ttft_ms ?? '-'}ms / ${x.total_ms}ms</td>
     <td class="mono">${x.prompt_tokens ?? '-'} / ${x.completion_tokens ?? '-'}</td>
     <td>${x.has_body ? `<button class="btn sec sm" data-action="view-body" data-id="${esc(x.request_id)}">Inspect</button>` : '-'}</td></tr>`).join('');
-  document.getElementById('auditLogsTbody').innerHTML = r.audits.map(a => `<tr>
+  document.getElementById('auditLogsTbody').innerHTML = (r.audits || []).map(a => `<tr>
     <td class="muted">${esc(a.ts)}</td><td><span class="pill info">${esc(a.category)}</span></td>
     <td class="mono">${esc(a.actor)}</td><td>${esc(a.message)}</td></tr>`).join('');
 }

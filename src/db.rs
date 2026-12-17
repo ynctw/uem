@@ -15,7 +15,7 @@ mod video_jobs;
 pub use error::DbError;
 pub use models::{
     Backend, ClientModelExposure, ClientProfile, ConfigSnapshot, DiscoveredModel, DynamicSettings,
-    ModelAlias, OwuConfig, VoiceAlias,
+    LoggingStorageConfig, ModelAlias, OwuConfig, VoiceAlias,
 };
 
 use crate::auth::{generate_api_key, generate_secret_hex, hash_password};

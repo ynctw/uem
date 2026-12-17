@@ -5,7 +5,9 @@ mod config;
 mod db;
 mod defaults;
 mod discovery;
+mod modules;
 mod owu;
+mod storage;
 mod proxy;
 mod telemetry;
 mod tls;
@@ -144,13 +146,48 @@ async fn run_server() -> Result<(), String> {
         }
     }
 
-    let telemetry = telemetry::TelemetryStore::open(
-        &cfg.scratch_dir,
-        &cfg.log_dir,
-        &cfg.archive_dir,
+    let telemetry = telemetry::TelemetryStore::open_disabled(
         cfg.scratch_max_bodies,
         cfg.scratch_max_body_bytes,
     )?;
+    let storage_cfg = db.get_logging_storage_config();
+    if storage_cfg.logging_enabled && storage_cfg.both_verified() {
+        let mount_map = cfg.smb_mount_map();
+        match (
+            storage::resolve_network_path(
+                &storage_cfg.scratch_path,
+                &mount_map,
+                cfg.allow_local_storage_for_tests,
+            ),
+            storage::resolve_network_path(
+                &storage_cfg.log_path,
+                &mount_map,
+                cfg.allow_local_storage_for_tests,
+            ),
+        ) {
+            (Ok(sr), Ok(lr)) => {
+                let archive_dir = lr.resolved_path.join("archive");
+                if let Err(e) = telemetry.configure_storage(
+                    &sr.resolved_path,
+                    &lr.resolved_path,
+                    &archive_dir,
+                    sr.is_network_fs,
+                ) {
+                    tracing::warn!(error = %e, "saved logging storage could not be opened on boot; logging paused");
+                } else {
+                    tracing::info!(
+                        scratch = %sr.resolved_path.display(),
+                        logs = %lr.resolved_path.display(),
+                        "restored verified logging storage on boot"
+                    );
+                }
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                tracing::warn!(error = %e, "saved logging storage mount unavailable on boot; logging paused");
+            }
+        }
+    }
+    let modules = modules::ModuleStore::new(cfg.modules_dir.clone());
     let read_timeout = (cfg.upstream_read_timeout_secs > 0)
         .then(|| Duration::from_secs(cfg.upstream_read_timeout_secs));
     let http = tls::build_http_client(cfg.custom_ca_bundle.as_deref(), read_timeout)?;
@@ -164,10 +201,12 @@ async fn run_server() -> Result<(), String> {
         config: cfg.clone(),
         db: db.clone(),
         telemetry: telemetry.clone(),
+        modules: modules.clone(),
         http: http.clone(),
         router,
         interceptor,
         settings_notify: settings_notify.clone(),
+        storage_lock: Arc::new(tokio::sync::Mutex::new(())),
         login_semaphore,
         login_limit: Arc::new(admin_api::LoginRateLimit::new(cfg.login_rate_per_min)),
         inflight_streams: Arc::new(AtomicUsize::new(0)),
@@ -230,8 +269,11 @@ async fn run_server() -> Result<(), String> {
     let ds = state.db.get_dynamic_settings();
     let db_final = state.db.clone();
     let tel_final = state.telemetry.clone();
-    match tokio::task::spawn_blocking(move || -> Result<telemetry::FlushReport, String> {
+    match tokio::task::spawn_blocking(move || -> Result<Option<telemetry::FlushReport>, String> {
         db_final.flush_key_last_used();
+        if !tel_final.is_logging_enabled() {
+            return Ok(None);
+        }
         let deadline = std::time::Instant::now() + Duration::from_secs(12);
         let mut total = tel_final.flush_and_archive(ds.archive_after_days)?;
         while total.truncated && std::time::Instant::now() < deadline {
@@ -242,17 +284,18 @@ async fn run_server() -> Result<(), String> {
             total.flushed_at = next.flushed_at;
             total.truncated = next.truncated;
         }
-        Ok(total)
+        Ok(Some(total))
     })
     .await
     {
-        Ok(Ok(rep)) => tracing::info!(
+        Ok(Ok(Some(rep))) => tracing::info!(
             flushed_requests = rep.flushed_requests,
             flushed_audits = rep.flushed_audits,
             archived_files = rep.archived_files,
             truncated = rep.truncated,
             "shutdown flush complete"
         ),
+        Ok(Ok(None)) => tracing::info!("logging disabled; skipping shutdown scratch flush"),
         Ok(Err(e)) => tracing::error!(error = %e, "shutdown flush failed"),
         Err(e) => tracing::error!(error = %e, "shutdown flush task join error"),
     }
@@ -328,6 +371,10 @@ fn spawn_background_tasks(state: &Arc<proxy::AppState>) {
                         .unwrap_or(0);
                         if purged > 0 {
                             tracing::info!(purged, "purged expired video job rows");
+                        }
+                        if !tel.is_logging_enabled() {
+                            last_flush = tokio::time::Instant::now();
+                            continue;
                         }
                         match tokio::task::spawn_blocking(move || tel.flush_and_archive(days)).await {
                             Ok(Ok(rep)) => {
@@ -523,6 +570,17 @@ fn build_router(state: Arc<proxy::AppState>) -> Router {
         )
         .route("/api/admin/owu", post(admin_api::handle_set_owu))
         .route("/api/admin/owu/sync", post(admin_api::handle_owu_sync_now))
+        .route("/api/admin/modules", get(admin_api::handle_list_modules))
+        .route("/api/admin/modules/refresh", post(admin_api::handle_refresh_modules))
+        .route(
+            "/api/admin/modules/{id}/settings",
+            post(admin_api::handle_save_module_settings),
+        )
+        .route(
+            "/api/admin/storage",
+            get(admin_api::handle_get_storage).post(admin_api::handle_set_storage),
+        )
+        .route("/api/admin/storage/test", post(admin_api::handle_test_storage))
         .route("/api/admin/flush", post(admin_api::handle_flush_now))
         .route("/api/admin/logs", get(admin_api::handle_get_logs))
         .route("/api/admin/logs/{request_id}/body", get(admin_api::handle_get_body))

@@ -57,10 +57,12 @@ pub struct AppState {
     pub config: crate::config::RuntimeConfig,
     pub db: ConfigDb,
     pub telemetry: TelemetryStore,
+    pub modules: crate::modules::ModuleStore,
     pub http: Client,
     pub router: Arc<dyn RouteResolver>,
     pub interceptor: Arc<dyn TrafficInterceptor>,
     pub settings_notify: Arc<Notify>,
+    pub storage_lock: Arc<tokio::sync::Mutex<()>>,
     pub login_semaphore: Arc<Semaphore>,
     /// Login attempt limiter for the admin console. Keyed by source address and username.
     pub login_limit: Arc<crate::admin_api::LoginRateLimit>,

@@ -10,9 +10,11 @@ services:
     environment:
       UEM_LISTEN_ADDR: "0.0.0.0:8090"
       UEM_DATA_DIR: "/data"
-      UEM_SCRATCH_DIR: "/scratch"
-      UEM_LOG_DIR: "/logs"
-      UEM_ARCHIVE_DIR: "/archive"
+      UEM_MODULES_DIR: "/data/modules"
+      # Logging & Scratch start disabled by default until both network paths pass Test Read/Write
+      # in the UEM Administration tab. Map SMB shares mounted into the container here so UNC
+      # (\host\share\path) and smb://host/share/path inputs resolve automatically:
+      # UEM_SMB_MOUNT_MAP: "\\10.57.1.10\uem=/mnt/smb/uem"
       UEM_FLUSH_INTERVAL_MINUTES: "720"   # 12 hours
       UEM_ARCHIVE_AFTER_DAYS: "30"
       UEM_SCRATCH_MAX_BODIES: "2000"
@@ -46,18 +48,13 @@ services:
       # UEM_CUSTOM_CA_BUNDLE: "/certs/lab-root-ca.pem"
       # Prometheus scrape token. GET /metrics answers 404 when it is unset.
       # UEM_METRICS_TOKEN: "prometheus-secret"
-    tmpfs:
-      - /scratch:size=1G,mode=0700,uid=10001,gid=10001
     volumes:
-      # Named volumes inherit UID 10001 (uem) ownership from the image automatically.
-      # If you prefer host bind mounts (./data:/data, ./logs:/logs, ./archive:/archive),
-      # first run: mkdir -p data logs archive && sudo chown -R 10001:10001 data logs archive
+      # Named volume inherits UID 10001 (uem) ownership from the image automatically.
+      # Modules JSON manifests live in /data/modules (UEM_MODULES_DIR).
       - uem_data:/data
-      - uem_logs:/logs
-      - uem_archive:/archive
+      # Mount your SMB/CIFS share (via Docker cifs volume or host mount) to enable logging:
+      # - /mnt/smb/uem:/mnt/smb/uem
       # - ./certs:/certs:ro
 
 volumes:
   uem_data:
-  uem_logs:
-  uem_archive:

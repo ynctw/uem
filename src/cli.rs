@@ -367,7 +367,7 @@ pub enum CtlCommand {
         #[arg(long)]
         poll_interval_seconds: Option<u64>,
     },
-    /// Flush /scratch telemetry to /logs and archive old logs now
+    /// Flush scratch telemetry to log storage and archive old logs now
     Flush,
     /// Show recent request and audit logs
     Logs {
@@ -391,6 +391,38 @@ pub enum CtlCommand {
         username: String,
         #[arg(long)]
         new_password: String,
+    },
+    /// List loaded Per-Client Modules (PCM) and parse errors
+    Modules,
+    /// Re-scan UEM_MODULES_DIR for Per-Client Module JSON manifests
+    RefreshModules,
+    /// Save settings JSON for a Per-Client Module
+    SetModule {
+        #[arg(long)]
+        id: String,
+        #[arg(long, default_value = "{}")]
+        values: String,
+        #[arg(long, value_delimiter = ',')]
+        clear_fields: Option<Vec<String>>,
+    },
+    /// Show Scratch and Log Storage configuration and verification status
+    Storage,
+    /// Run live read/write (+ SQLite for scratch) probe against a network storage path
+    TestStorage {
+        /// Target slot: 'scratch' or 'logs'
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        path: String,
+    },
+    /// Update Scratch/Log Storage paths and toggle logging (requires both paths verified)
+    SetStorage {
+        #[arg(long)]
+        scratch_path: Option<String>,
+        #[arg(long)]
+        log_path: Option<String>,
+        #[arg(long, action = clap::ArgAction::Set)]
+        logging_enabled: bool,
     },
 }
 
@@ -862,6 +894,50 @@ pub async fn run_ctl(
             ctl.post(
                 "/api/auth/password",
                 json!({ "username": username, "new_password": new_password }),
+            )
+            .await
+        }
+        CtlCommand::Modules => ctl.get("/api/admin/modules").await,
+        CtlCommand::RefreshModules => ctl.post("/api/admin/modules/refresh", json!({})).await,
+        CtlCommand::SetModule {
+            id,
+            values,
+            clear_fields,
+        } => {
+            let parsed: Value = serde_json::from_str(&values)
+                .map_err(|e| format!("invalid --values JSON: {e}"))?;
+            if !parsed.is_object() {
+                return Err("--values must be a JSON object".to_string());
+            }
+            ctl.post(
+                &format!("/api/admin/modules/{}/settings", pct_encode(&id)),
+                json!({
+                    "values": parsed,
+                    "clear_fields": clear_fields.unwrap_or_default(),
+                }),
+            )
+            .await
+        }
+        CtlCommand::Storage => ctl.get("/api/admin/storage").await,
+        CtlCommand::TestStorage { target, path } => {
+            ctl.post(
+                "/api/admin/storage/test",
+                json!({ "target": target, "path": path }),
+            )
+            .await
+        }
+        CtlCommand::SetStorage {
+            scratch_path,
+            log_path,
+            logging_enabled,
+        } => {
+            ctl.post(
+                "/api/admin/storage",
+                json!({
+                    "scratch_path": scratch_path,
+                    "log_path": log_path,
+                    "logging_enabled": logging_enabled,
+                }),
             )
             .await
         }

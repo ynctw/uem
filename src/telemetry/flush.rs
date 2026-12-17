@@ -19,10 +19,20 @@ impl TelemetryStore {
             .map_err(|_| "flush lock poisoned".to_string())?;
         self.drain_pending_writes();
 
+        if !self.is_logging_enabled() {
+            return Err("logging is disabled".to_string());
+        }
+        let active = self
+            .storage_paths
+            .lock()
+            .map_err(|_| "storage paths lock poisoned".to_string())?
+            .clone()
+            .ok_or_else(|| "logging storage paths are not configured".to_string())?;
+
         let now = Utc::now();
         let fallback_day = now.format("%Y-%m-%d").to_string();
-        std::fs::create_dir_all(&self.log_dir).map_err(|e| e.to_string())?;
-        std::fs::create_dir_all(&self.archive_dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&active.log_dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&active.archive_dir).map_err(|e| e.to_string())?;
 
         // Keyset batches: one batch loads at most FLUSH_BATCH rows, one run moves at most
         // MAX_FLUSH_ROWS rows. Memory and run time stay flat regardless of the backlog size.
@@ -31,10 +41,13 @@ impl TelemetryStore {
         let mut cursor: i64 = 0;
         loop {
             let reqs: Vec<RequestLogEntry> = {
-                let conn = self
+                let guard = self
                     .scratch_conn
                     .lock()
                     .map_err(|_| "scratch db lock poisoned".to_string())?;
+                let conn = guard
+                    .as_ref()
+                    .ok_or_else(|| "scratch db is not open".to_string())?;
                 let mut rstmt = conn
                     .prepare(
                         "SELECT id, ts, request_id, client_name, endpoint, requested_model, backend_id, upstream_model, voice_in, voice_out, stream, status, ttft_ms, total_ms, prompt_tokens, completion_tokens, error, has_body, backend_name
@@ -82,7 +95,7 @@ impl TelemetryStore {
                 by_day.entry(day).or_default().push(r);
             }
             for (day, rows) in by_day {
-                let p = self.log_dir.join(format!("requests-{day}.jsonl"));
+                let p = active.log_dir.join(format!("requests-{day}.jsonl"));
                 let mut f = OpenOptions::new()
                     .create(true)
                     .append(true)
@@ -96,10 +109,13 @@ impl TelemetryStore {
                 f.sync_data().map_err(|e| e.to_string())?;
                 // Mark flushed only after the day file is on disk. A crash in between replays the
                 // batch, so archive readers dedupe on `request_id`.
-                let conn = self
+                let guard = self
                     .scratch_conn
                     .lock()
                     .map_err(|_| "scratch db lock poisoned".to_string())?;
+                let conn = guard
+                    .as_ref()
+                    .ok_or_else(|| "scratch db is not open".to_string())?;
                 let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
                 for r in &rows {
                     tx.execute(
@@ -117,7 +133,8 @@ impl TelemetryStore {
         }
         let mut deleted_any = false;
         if flushed_requests > 0 {
-            if let Ok(conn) = self.scratch_conn.lock() {
+            if let Ok(guard) = self.scratch_conn.lock() {
+                if let Some(conn) = guard.as_ref() {
                 if conn
                     .execute(
                         "DELETE FROM request_logs WHERE flushed = 1 AND id <= (
@@ -130,6 +147,7 @@ impl TelemetryStore {
                 {
                     deleted_any = true;
                 }
+                }
             }
         }
 
@@ -137,10 +155,13 @@ impl TelemetryStore {
         let mut cursor: i64 = 0;
         loop {
             let audits: Vec<AuditLogEntry> = {
-                let conn = self
+                let guard = self
                     .scratch_conn
                     .lock()
                     .map_err(|_| "scratch db lock poisoned".to_string())?;
+                let conn = guard
+                    .as_ref()
+                    .ok_or_else(|| "scratch db is not open".to_string())?;
                 let mut astmt = conn
                     .prepare("SELECT id, ts, category, actor, message FROM audit_logs WHERE flushed = 0 AND id > ?1 ORDER BY id ASC LIMIT ?2")
                     .map_err(|e| e.to_string())?;
@@ -171,7 +192,7 @@ impl TelemetryStore {
                 by_day.entry(day).or_default().push(a);
             }
             for (day, rows) in by_day {
-                let p = self.log_dir.join(format!("audit-{day}.jsonl"));
+                let p = active.log_dir.join(format!("audit-{day}.jsonl"));
                 let mut f = OpenOptions::new()
                     .create(true)
                     .append(true)
@@ -183,10 +204,13 @@ impl TelemetryStore {
                     }
                 }
                 f.sync_data().map_err(|e| e.to_string())?;
-                let conn = self
+                let guard = self
                     .scratch_conn
                     .lock()
                     .map_err(|_| "scratch db lock poisoned".to_string())?;
+                let conn = guard
+                    .as_ref()
+                    .ok_or_else(|| "scratch db is not open".to_string())?;
                 let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
                 for a in &rows {
                     tx.execute(
@@ -203,7 +227,8 @@ impl TelemetryStore {
             }
         }
         if flushed_audits > 0 {
-            if let Ok(conn) = self.scratch_conn.lock() {
+            if let Ok(guard) = self.scratch_conn.lock() {
+                if let Some(conn) = guard.as_ref() {
                 if conn
                     .execute(
                         "DELETE FROM audit_logs WHERE flushed = 1 AND id <= (
@@ -216,13 +241,19 @@ impl TelemetryStore {
                 {
                     deleted_any = true;
                 }
+                }
             }
         }
         if deleted_any {
-            if let Ok(conn) = self.scratch_conn.lock() {
-                let _ = conn.execute_batch(
-                    "PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);",
-                );
+            if let Ok(guard) = self.scratch_conn.lock() {
+                if let Some(conn) = guard.as_ref() {
+                    let sql = if active.use_delete_journal {
+                        "PRAGMA incremental_vacuum;"
+                    } else {
+                        "PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);"
+                    };
+                    let _ = conn.execute_batch(sql);
+                }
             }
         }
 
@@ -232,7 +263,7 @@ impl TelemetryStore {
             - ChronoDuration::try_days(safe_days as i64)
                 .unwrap_or_else(|| ChronoDuration::days(30));
         let mut archived_files = 0usize;
-        if let Ok(entries) = std::fs::read_dir(&self.log_dir) {
+        if let Ok(entries) = std::fs::read_dir(&active.log_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
@@ -243,7 +274,7 @@ impl TelemetryStore {
                 let mod_dt: DateTime<Utc> = modified.into();
                 if mod_dt < cutoff {
                     if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
-                        let out_path = unique_archive_path(&self.archive_dir, fname, now.timestamp());
+                        let out_path = unique_archive_path(&active.archive_dir, fname, now.timestamp());
                         if compress_file_streaming_atomic(&path, &out_path).is_ok()
                             && std::fs::remove_file(&path).is_ok()
                         {

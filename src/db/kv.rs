@@ -2,7 +2,7 @@
 //! Open WebUI sync imported.
 
 use super::error::DbError;
-use super::models::{DynamicSettings, OwuConfig};
+use super::models::{DynamicSettings, LoggingStorageConfig, OwuConfig};
 use super::ConfigDb;
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -221,5 +221,90 @@ impl ConfigDb {
             "INSERT OR REPLACE INTO kv_settings (key, value) VALUES ('owu_imported_ids', ?1)",
             params![encoded],
         );
+    }
+
+    pub fn get_logging_storage_config(&self) -> LoggingStorageConfig {
+        let Ok(conn) = self.lock_conn() else {
+            return LoggingStorageConfig::default();
+        };
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM kv_settings WHERE key = 'logging_storage_config'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        raw.and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn set_logging_storage_config(&self, cfg: &LoggingStorageConfig) -> Result<(), DbError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT OR REPLACE INTO kv_settings (key, value) VALUES ('logging_storage_config', ?1)",
+            params![serde_json::to_string(cfg)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_module_values(&self, module_id: &str) -> serde_json::Map<String, Value> {
+        let Ok(conn) = self.lock_conn() else {
+            return serde_json::Map::new();
+        };
+        let key = format!("pcm_values:{module_id}");
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM kv_settings WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        raw.and_then(|s| serde_json::from_str::<serde_json::Map<String, Value>>(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn get_module_values_batch(
+        &self,
+        module_ids: &[String],
+    ) -> std::collections::HashMap<String, serde_json::Map<String, Value>> {
+        let mut out = std::collections::HashMap::new();
+        let Ok(conn) = self.lock_conn() else {
+            return out;
+        };
+        for mid in module_ids {
+            let key = format!("pcm_values:{mid}");
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM kv_settings WHERE key = ?1",
+                    params![key],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            let map = raw
+                .and_then(|s| serde_json::from_str::<serde_json::Map<String, Value>>(&s).ok())
+                .unwrap_or_default();
+            out.insert(mid.clone(), map);
+        }
+        out
+    }
+
+    pub fn set_module_values(
+        &self,
+        module_id: &str,
+        values: &serde_json::Map<String, Value>,
+    ) -> Result<(), DbError> {
+        let conn = self.lock_conn()?;
+        let key = format!("pcm_values:{module_id}");
+        conn.execute(
+            "INSERT OR REPLACE INTO kv_settings (key, value) VALUES (?1, ?2)",
+            params![key, serde_json::to_string(values)?],
+        )?;
+        Ok(())
     }
 }

@@ -27,31 +27,59 @@
       <h1>UEM — Unified Endpoint Management</h1>
       <div class="row" style="margin:0">
         <span id="actorLabel" class="muted"></span>
-        <button class="btn sec" id="btnPoll">Poll Backends</button>
-        <button class="btn sec" id="btnFlush">Flush Scratch</button>
+        <button class="btn sec" id="btnPoll">Poll Endpoints</button>
         <button class="btn sec" id="btnLogout">Logout</button>
       </div>
     </header>
     <nav id="tabs">
-      <button class="active" data-tab="overview">Overview &amp; OWU</button>
-      <button data-tab="backends">Backends</button>
-      <button data-tab="aliases">Aliases &amp; Voices</button>
-      <button data-tab="clients">Clients &amp; Exposures</button>
-      <button data-tab="keys">API Keys</button>
-      <button data-tab="inspector">Live Inspector</button>
+      <button class="active" data-tab="overview">Overview</button>
+      <button data-tab="pcm">Per-client Modules</button>
+      <button data-tab="backends">Engine Endpoints</button>
+      <button data-tab="aliases">Model Aliases</button>
+      <button data-tab="clients">Client Profiles</button>
+      <button data-tab="inspector">Stream Inspector</button>
       <button data-tab="logs">Logs &amp; Storage</button>
+      <button data-tab="admin">UEM Administration</button>
     </nav>
 
     <main>
       <div id="loadErr" class="card hidden" style="border-color:var(--err); color:var(--err)"></div>
+
       <section id="tab-overview">
-        <div class="grid2">
-          <div class="card">
-            <h2>System Status &amp; Paths</h2>
-            <pre id="statusPre">Loading...</pre>
+        <div class="kpi-grid" id="overviewKpis">
+          <div class="kpi"><div class="kpi-label">Engine Endpoints</div><div class="kpi-val" id="kpiBackends">-</div></div>
+          <div class="kpi"><div class="kpi-label">Discovered Models</div><div class="kpi-val" id="kpiModels">-</div></div>
+          <div class="kpi"><div class="kpi-label">Model / Voice Aliases</div><div class="kpi-val" id="kpiAliases">-</div></div>
+          <div class="kpi"><div class="kpi-label">Client Profiles</div><div class="kpi-val" id="kpiClients">-</div></div>
+          <div class="kpi"><div class="kpi-label">Per-client Modules</div><div class="kpi-val" id="kpiModules">-</div></div>
+          <div class="kpi"><div class="kpi-label">Logging &amp; Scratch</div><div class="kpi-val" id="kpiLogging">-</div></div>
+          <div class="kpi"><div class="kpi-label">OWU Auto-Sync</div><div class="kpi-val" id="kpiOwu">-</div></div>
+        </div>
+        <div class="card">
+          <h2>System Status &amp; Active Paths</h2>
+          <pre id="statusPre">Loading...</pre>
+        </div>
+      </section>
+
+      <section id="tab-pcm" class="hidden">
+        <div class="card">
+          <div class="row" style="justify-content:space-between; margin-bottom:0">
+            <div>
+              <h2 style="margin-bottom:4px">Per-client Modules</h2>
+              <span class="muted">JSON module definitions loaded from <span id="pcmDirLabel" class="mono">-</span></span>
+            </div>
+            <button class="btn sec" id="btnRefreshModules">Refresh Modules</button>
           </div>
-          <div class="card">
-            <h2>Open WebUI Sync</h2>
+          <div id="pcmErrors" class="hidden" style="margin-top:10px; color:var(--err)"></div>
+        </div>
+
+        <div class="grid2" id="pcmCardsContainer">
+          <div class="card" id="owuModuleCard">
+            <div class="row" style="justify-content:space-between; margin-bottom:8px">
+              <h2 style="margin:0" id="owuCardTitle">Open WebUI Sync</h2>
+              <span class="pill info">built-in</span>
+            </div>
+            <div class="muted" id="owuCardDesc" style="margin-bottom:10px">Syncs live model context lengths and capabilities into Open WebUI.</div>
             <div class="row">
               <label><input type="checkbox" id="owuEnabled" /> Enable Auto-Sync</label>
               <label><input type="checkbox" id="owuCaps" /> Sync Capabilities</label>
@@ -72,32 +100,12 @@
             <div id="owuMsg" class="muted"></div>
           </div>
         </div>
-        <div class="grid2">
-          <div class="card">
-            <h2>Telemetry &amp; Flush Settings</h2>
-            <div class="row">
-              <label><input type="checkbox" id="setCapture" /> Global Capture Bodies</label>
-              <label class="muted">Flush (min):</label><input id="setFlush" type="number" min="1" max="43200" style="width:85px" />
-              <label class="muted">Archive (days):</label><input id="setArchive" type="number" min="1" max="3650" style="width:75px" />
-              <label class="muted">Poll (sec):</label><input id="setPoll" type="number" min="5" max="86400" style="width:75px" />
-              <button class="btn" id="btnSaveSettings">Save</button>
-            </div>
-          </div>
-          <div class="card">
-            <h2>Change Admin Password</h2>
-            <div class="row">
-              <input id="pwUser" value="admin" style="width:110px" />
-              <input id="pwCur" type="password" placeholder="Current password" style="flex:1" />
-              <input id="pwNew" type="password" placeholder="New password (8+ chars)" style="flex:1" />
-              <button class="btn sec" id="btnChangePw">Update</button>
-            </div>
-          </div>
-        </div>
+        <div class="grid2" id="pcmCustomGrid"></div>
       </section>
 
       <section id="tab-backends" class="hidden">
         <div class="card">
-          <h2>Add / Update Backend</h2>
+          <h2>Add / Update Engine Endpoint</h2>
           <div class="row">
             <input type="hidden" id="bId" />
             <input id="bName" placeholder="Name (e.g. basalt-5090)" />
@@ -113,12 +121,12 @@
             <input id="bVoices" placeholder="Manual voices (comma-sep)" />
             <label><input type="checkbox" id="bClearKey" /> Clear Key</label>
             <label><input type="checkbox" id="bEnabled" checked /> Enabled</label>
-            <button class="btn" id="btnAddBackend">Save Backend</button>
+            <button class="btn" id="btnAddBackend">Save Endpoint</button>
             <button class="btn sec" id="btnResetBackend">New</button>
           </div>
         </div>
         <div class="card">
-          <h2>Configured Backends</h2>
+          <h2>Configured Engine Endpoints</h2>
           <table><thead><tr><th>Name</th><th>Kind</th><th>URL</th><th>Enabled</th><th>Status</th><th>ID</th><th></th></tr></thead>
             <tbody id="backendsTbody"></tbody></table>
         </div>
@@ -222,42 +230,55 @@
           <table><thead><tr><th>Client ID</th><th>Model</th><th>Enabled</th><th>In / Out</th><th>n_ctx</th><th>Overrides</th><th></th></tr></thead>
             <tbody id="exposuresTbody"></tbody></table>
         </div>
-      </section>
-
-      <section id="tab-keys" class="hidden">
         <div class="card">
-          <h2>Generate API Key</h2>
+          <h2>Client API Keys (<span class="mono">uem_client_...</span>)</h2>
           <div class="row">
-            <input id="kName" placeholder="Key label (e.g. owu-prod, cosmos-agent)" />
-            <select id="kRole"><option value="client">client</option><option value="admin">admin</option></select>
+            <input id="ckName" placeholder="Key label (e.g. owu-prod)" />
             <select id="kClientId" style="flex:1"></select>
-            <button class="btn" id="btnCreateKey">Generate Key</button>
+            <button class="btn" id="btnCreateClientKey">Generate Client Key</button>
           </div>
-          <div id="newKeyBox" class="hidden card" style="border-color:var(--ok)">
-            <strong>Copy this key now (shown once):</strong>
-            <pre id="newKeyVal" class="mono"></pre>
+          <div id="newClientKeyBox" class="hidden card" style="border-color:var(--ok)">
+            <strong>Copy this client key now (shown once):</strong>
+            <pre id="newClientKeyVal" class="mono"></pre>
           </div>
-          <table><thead><tr><th>Name</th><th>Role</th><th>Prefix</th><th>Client ID</th><th>Last Used</th><th></th></tr></thead>
-            <tbody id="keysTbody"></tbody></table>
+          <table><thead><tr><th>Name</th><th>Prefix</th><th>Client ID</th><th>Last Used</th><th></th></tr></thead>
+            <tbody id="clientKeysTbody"></tbody></table>
         </div>
       </section>
 
       <section id="tab-inspector" class="hidden">
         <div class="card">
-          <h2>Live Raw Request / Response Examiner (SSE)</h2>
+          <h2>Stream Inspector — Live Raw Request / Response Examiner (SSE)</h2>
           <div class="row">
             <button class="btn" id="btnInspStart">Connect Live Stream</button>
             <button class="btn sec" id="btnInspStop">Disconnect</button>
             <button class="btn sec" id="btnInspClear">Clear</button>
-            <span id="inspStatus" class="muted">Disconnected (enable Capture Bodies globally or per-client)</span>
+            <span id="inspStatus" class="muted">Disconnected (enable Logging in UEM Administration and Capture Bodies globally or per-client)</span>
           </div>
           <div id="liveList"></div>
         </div>
       </section>
 
       <section id="tab-logs" class="hidden">
+        <div id="logsDisabledBanner" class="card hidden" style="border-color:var(--warn)">
+          <strong>Logging &amp; Scratch storage is currently disabled.</strong>
+          <span class="muted">Configure and test both network Scratch and Log Storage locations in <strong>UEM Administration</strong> to enable logging.</span>
+        </div>
         <div class="card">
-          <h2>Recent Requests (from /scratch)</h2>
+          <div class="row" style="justify-content:space-between; margin-bottom:8px">
+            <h2 style="margin:0">Telemetry &amp; Flush Settings</h2>
+            <button class="btn sec" id="btnFlush">Flush Scratch</button>
+          </div>
+          <div class="row">
+            <label><input type="checkbox" id="setCapture" /> Global Capture Bodies</label>
+            <label class="muted">Flush (min):</label><input id="setFlush" type="number" min="1" max="43200" style="width:85px" />
+            <label class="muted">Archive (days):</label><input id="setArchive" type="number" min="1" max="3650" style="width:75px" />
+            <label class="muted">Poll (sec):</label><input id="setPoll" type="number" min="5" max="86400" style="width:75px" />
+            <button class="btn" id="btnSaveSettings">Save</button>
+          </div>
+        </div>
+        <div class="card">
+          <h2>Recent Requests (from Scratch)</h2>
           <div class="row">
             <input id="logClientFilter" placeholder="Filter by client name" />
             <button class="btn sec" id="btnRefreshLogs">Refresh</button>
@@ -277,6 +298,56 @@
           <h2>Audit &amp; Sync Events</h2>
           <table><thead><tr><th>Time</th><th>Category</th><th>Actor</th><th>Message</th></tr></thead>
             <tbody id="auditLogsTbody"></tbody></table>
+        </div>
+      </section>
+
+      <section id="tab-admin" class="hidden">
+        <div class="card">
+          <h2>Scratch &amp; Log Storage (Network / SMB Only)</h2>
+          <div class="muted" style="margin-bottom:10px">
+            Both locations must point to a network mount (SMB/CIFS/NFS via <span class="mono">\\host\share\path</span>, <span class="mono">smb://host/share/path</span> mapped in <span class="mono">UEM_SMB_MOUNT_MAP</span>, or a mounted network path). Logging and Scratch stay disabled until both locations pass Read/Write testing.
+          </div>
+          <div class="row">
+            <label class="muted" style="min-width:140px">Scratch Location:</label>
+            <input id="stScratchPath" placeholder="\\nas\uem\scratch or /mnt/smb/uem/scratch" style="flex:1; min-width:240px" />
+            <button class="btn sec" id="btnTestScratch">Test Read/Write</button>
+            <span id="stScratchPill" class="pill warn">Untested</span>
+          </div>
+          <div class="row">
+            <label class="muted" style="min-width:140px">Log Storage Location:</label>
+            <input id="stLogPath" placeholder="\\nas\uem\logs or /mnt/smb/uem/logs" style="flex:1; min-width:240px" />
+            <button class="btn sec" id="btnTestLogs">Test Read/Write</button>
+            <span id="stLogPill" class="pill warn">Untested</span>
+          </div>
+          <div class="row" style="margin-top:12px">
+            <label><input type="checkbox" id="stLoggingEnabled" disabled /> Enable Logging (includes Scratch)</label>
+            <button class="btn" id="btnSaveStorage">Apply Storage Settings</button>
+            <span id="stStorageMeta" class="muted"></span>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>UEM Management Bearer Tokens (<span class="mono">uem_admin_...</span>)</h2>
+          <div class="row">
+            <input id="akName" placeholder="Admin key label (e.g. cosmos-agent, cli-ops)" style="flex:1" />
+            <button class="btn" id="btnCreateAdminKey">Generate Admin Token</button>
+          </div>
+          <div id="newAdminKeyBox" class="hidden card" style="border-color:var(--ok)">
+            <strong>Copy this admin token now (shown once):</strong>
+            <pre id="newAdminKeyVal" class="mono"></pre>
+          </div>
+          <table><thead><tr><th>Name</th><th>Prefix</th><th>Last Used</th><th></th></tr></thead>
+            <tbody id="adminKeysTbody"></tbody></table>
+        </div>
+
+        <div class="card">
+          <h2>Change Admin Password</h2>
+          <div class="row">
+            <input id="pwUser" value="admin" style="width:110px" />
+            <input id="pwCur" type="password" placeholder="Current password" style="flex:1" />
+            <input id="pwNew" type="password" placeholder="New password (8+ chars)" style="flex:1" />
+            <button class="btn sec" id="btnChangePw">Update</button>
+          </div>
         </div>
       </section>
     </main>

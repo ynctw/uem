@@ -5,9 +5,14 @@ use std::path::PathBuf;
 pub struct RuntimeConfig {
     pub listen_addr: String,
     pub data_dir: PathBuf,
+    pub modules_dir: PathBuf,
     pub scratch_dir: PathBuf,
     pub log_dir: PathBuf,
     pub archive_dir: PathBuf,
+    /// Raw `UEM_SMB_MOUNT_MAP` mapping string (`\host\share=/mnt/smb/share;...`).
+    pub smb_mount_map_raw: String,
+    /// Test-only bypass allowing local directories for Scratch/Log probes when no SMB mount exists.
+    pub allow_local_storage_for_tests: bool,
     pub flush_interval_minutes: u64,
     pub archive_after_days: u64,
     pub scratch_max_bodies: usize,
@@ -60,9 +65,12 @@ impl RuntimeConfig {
         Self {
             listen_addr: env_str("UEM_LISTEN_ADDR").unwrap_or_else(|| "0.0.0.0:8090".to_string()),
             data_dir: env_path("UEM_DATA_DIR", "/data"),
+            modules_dir: env_path("UEM_MODULES_DIR", "/data/modules"),
             scratch_dir: env_path("UEM_SCRATCH_DIR", "/scratch"),
             log_dir: env_path("UEM_LOG_DIR", "/logs"),
             archive_dir: env_path("UEM_ARCHIVE_DIR", "/archive"),
+            smb_mount_map_raw: env_str("UEM_SMB_MOUNT_MAP").unwrap_or_default(),
+            allow_local_storage_for_tests: env_bool("UEM_ALLOW_LOCAL_STORAGE_FOR_TESTS"),
             flush_interval_minutes: env_u64("UEM_FLUSH_INTERVAL_MINUTES", 720),
             archive_after_days: env_u64("UEM_ARCHIVE_AFTER_DAYS", 30),
             scratch_max_bodies: env_u64("UEM_SCRATCH_MAX_BODIES", 2000) as usize,
@@ -98,9 +106,12 @@ impl RuntimeConfig {
         Self {
             listen_addr: "127.0.0.1:0".to_string(),
             data_dir: root.join("data"),
+            modules_dir: root.join("modules"),
             scratch_dir: root.join("scratch"),
             log_dir: root.join("logs"),
             archive_dir: root.join("archive"),
+            smb_mount_map_raw: String::new(),
+            allow_local_storage_for_tests: true,
             flush_interval_minutes: 720,
             archive_after_days: 30,
             scratch_max_bodies: 50,
@@ -138,9 +149,11 @@ impl RuntimeConfig {
 
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.data_dir)?;
-        std::fs::create_dir_all(&self.scratch_dir)?;
-        std::fs::create_dir_all(&self.log_dir)?;
-        std::fs::create_dir_all(&self.archive_dir)?;
+        std::fs::create_dir_all(&self.modules_dir)?;
         Ok(())
+    }
+
+    pub fn smb_mount_map(&self) -> crate::storage::SmbMountMap {
+        crate::storage::SmbMountMap::parse(&self.smb_mount_map_raw)
     }
 }

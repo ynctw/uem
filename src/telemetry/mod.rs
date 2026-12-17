@@ -19,165 +19,165 @@ use scratch::{note_write_failure, write_request_row};
 use chrono::Utc;
 use rusqlite::{params, Connection};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{mpsc, Arc, Mutex};
 use tokio::sync::broadcast;
 
+#[derive(Clone, Debug)]
+pub(super) struct ActiveStoragePaths {
+    pub scratch_dir: PathBuf,
+    pub log_dir: PathBuf,
+    pub archive_dir: PathBuf,
+    pub use_delete_journal: bool,
+}
+
 #[derive(Clone)]
 pub struct TelemetryStore {
-    scratch_conn: Arc<Mutex<Connection>>,
+    scratch_conn: Arc<Mutex<Option<Connection>>>,
     writer_tx: SyncSender<WriterCmd>,
     flush_lock: Arc<Mutex<()>>,
-    log_dir: PathBuf,
-    archive_dir: PathBuf,
+    storage_paths: Arc<Mutex<Option<ActiveStoragePaths>>>,
+    logging_enabled: Arc<AtomicBool>,
     live_tx: broadcast::Sender<BodyCapture>,
     metrics: Arc<Mutex<MetricsState>>,
     owu_sync_ok: Arc<AtomicU64>,
     owu_sync_err: Arc<AtomicU64>,
     last_flush_unix: Arc<AtomicI64>,
     dropped_writes: Arc<AtomicU64>,
-    /// SQLite write failures. `SQLITE_FULL` on a full `/scratch` tmpfs is the common cause.
+    /// SQLite write failures. `SQLITE_FULL` on a full scratch store is the common cause.
     failed_writes: Arc<AtomicU64>,
     /// Bytes held by `body_captures`, tracked so byte-budget eviction stays cheap per request.
     body_bytes: Arc<AtomicI64>,
 }
 
+fn open_scratch_connection(scratch_dir: &Path, use_delete_journal: bool) -> Result<(Connection, i64), String> {
+    std::fs::create_dir_all(scratch_dir).map_err(|e| format!("create scratch dir: {e}"))?;
+    let db_path = scratch_dir.join("telemetry.db");
+    let conn =
+        Connection::open(&db_path).map_err(|e| format!("open scratch telemetry db: {e}"))?;
+    let journal_mode = if use_delete_journal { "DELETE" } else { "WAL" };
+    // page_size and auto_vacuum MUST be set before journal_mode initializes page 1 on disk.
+    conn.execute_batch(&format!(
+        "
+        PRAGMA page_size = 4096;
+        PRAGMA auto_vacuum = INCREMENTAL;
+        PRAGMA journal_mode = {journal_mode};
+        PRAGMA synchronous = NORMAL;
+        PRAGMA busy_timeout = 5000;
+
+        CREATE TABLE IF NOT EXISTS request_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts TEXT NOT NULL,
+            request_id TEXT NOT NULL UNIQUE,
+            client_name TEXT NOT NULL,
+            endpoint TEXT NOT NULL,
+            requested_model TEXT NOT NULL,
+            backend_id TEXT NOT NULL,
+            backend_name TEXT NOT NULL DEFAULT '',
+            upstream_model TEXT NOT NULL,
+            voice_in TEXT,
+            voice_out TEXT,
+            stream INTEGER NOT NULL,
+            status INTEGER NOT NULL,
+            ttft_ms INTEGER,
+            total_ms INTEGER NOT NULL,
+            prompt_tokens INTEGER,
+            completion_tokens INTEGER,
+            error TEXT,
+            has_body INTEGER NOT NULL DEFAULT 0,
+            flushed INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_req_flushed ON request_logs(flushed, id);
+        CREATE INDEX IF NOT EXISTS idx_req_client ON request_logs(client_name, id DESC);
+
+        CREATE TABLE IF NOT EXISTS body_captures (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            request_id TEXT NOT NULL UNIQUE,
+            ts TEXT NOT NULL,
+            client_name TEXT NOT NULL,
+            endpoint TEXT NOT NULL,
+            requested_model TEXT NOT NULL,
+            upstream_model TEXT NOT NULL,
+            raw_request TEXT NOT NULL,
+            rewritten_request TEXT NOT NULL,
+            raw_response TEXT NOT NULL,
+            status INTEGER NOT NULL,
+            ttft_ms INTEGER,
+            total_ms INTEGER NOT NULL,
+            bytes INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS audit_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts TEXT NOT NULL,
+            category TEXT NOT NULL,
+            actor TEXT NOT NULL,
+            message TEXT NOT NULL,
+            flushed INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_audit_flushed ON audit_logs(flushed, id);
+        "
+    ))
+    .map_err(|e| format!("init telemetry schema: {e}"))?;
+
+    for (table, column, decl) in [
+        ("request_logs", "backend_name", "TEXT NOT NULL DEFAULT ''"),
+        ("body_captures", "bytes", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        let present = conn
+            .query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = '{column}'"
+                ),
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            > 0;
+        if !present {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl};"))
+                .map_err(|e| format!("add {table}.{column}: {e}"))?;
+        }
+    }
+
+    let auto_vac: i64 = conn
+        .query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))
+        .unwrap_or(0);
+    if auto_vac != 2 {
+        let _ = conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;");
+    }
+
+    let stored_bytes: i64 = conn
+        .query_row(
+            "SELECT IFNULL(SUM(bytes), 0) FROM body_captures",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        .max(0);
+    Ok((conn, stored_bytes))
+}
+
 impl TelemetryStore {
-    pub fn open(
-        scratch_dir: &Path,
-        log_dir: &Path,
-        archive_dir: &Path,
+    /// Creates a telemetry store with disk logging and scratch persistence disabled.
+    /// In-memory Prometheus metrics remain active; scratch/log files are only opened after
+    /// `configure_storage` succeeds.
+    pub fn open_disabled(
         scratch_max_bodies: usize,
         scratch_max_body_bytes: usize,
     ) -> Result<Self, String> {
-        let db_path = scratch_dir.join("telemetry.db");
-        let conn =
-            Connection::open(&db_path).map_err(|e| format!("open scratch telemetry db: {e}"))?;
-        // page_size and auto_vacuum MUST be set before WAL mode initializes page 1 on disk,
-        // otherwise SQLite silently ignores auto_vacuum on newly created databases.
-        conn.execute_batch(
-            "
-            PRAGMA page_size = 4096;
-            PRAGMA auto_vacuum = INCREMENTAL;
-            PRAGMA journal_mode = WAL;
-            PRAGMA synchronous = NORMAL;
-            PRAGMA busy_timeout = 5000;
-
-            CREATE TABLE IF NOT EXISTS request_logs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts TEXT NOT NULL,
-                request_id TEXT NOT NULL UNIQUE,
-                client_name TEXT NOT NULL,
-                endpoint TEXT NOT NULL,
-                requested_model TEXT NOT NULL,
-                backend_id TEXT NOT NULL,
-                backend_name TEXT NOT NULL DEFAULT '',
-                upstream_model TEXT NOT NULL,
-                voice_in TEXT,
-                voice_out TEXT,
-                stream INTEGER NOT NULL,
-                status INTEGER NOT NULL,
-                ttft_ms INTEGER,
-                total_ms INTEGER NOT NULL,
-                prompt_tokens INTEGER,
-                completion_tokens INTEGER,
-                error TEXT,
-                has_body INTEGER NOT NULL DEFAULT 0,
-                flushed INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE INDEX IF NOT EXISTS idx_req_flushed ON request_logs(flushed, id);
-            CREATE INDEX IF NOT EXISTS idx_req_client ON request_logs(client_name, id DESC);
-
-            CREATE TABLE IF NOT EXISTS body_captures (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                request_id TEXT NOT NULL UNIQUE,
-                ts TEXT NOT NULL,
-                client_name TEXT NOT NULL,
-                endpoint TEXT NOT NULL,
-                requested_model TEXT NOT NULL,
-                upstream_model TEXT NOT NULL,
-                raw_request TEXT NOT NULL,
-                rewritten_request TEXT NOT NULL,
-                raw_response TEXT NOT NULL,
-                status INTEGER NOT NULL,
-                ttft_ms INTEGER,
-                total_ms INTEGER NOT NULL,
-                bytes INTEGER NOT NULL DEFAULT 0
-            );
-
-            CREATE TABLE IF NOT EXISTS audit_logs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts TEXT NOT NULL,
-                category TEXT NOT NULL,
-                actor TEXT NOT NULL,
-                message TEXT NOT NULL,
-                flushed INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE INDEX IF NOT EXISTS idx_audit_flushed ON audit_logs(flushed, id);
-            ",
-        )
-        .map_err(|e| format!("init telemetry schema: {e}"))?;
-
-        // A scratch database created by an older build has no `backend_name` or `bytes` column.
-        // `CREATE TABLE IF NOT EXISTS` never adds columns, so add them here.
-        for (table, column, decl) in [
-            ("request_logs", "backend_name", "TEXT NOT NULL DEFAULT ''"),
-            ("body_captures", "bytes", "INTEGER NOT NULL DEFAULT 0"),
-        ] {
-            let present = conn
-                .query_row(
-                    &format!(
-                        "SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = '{column}'"
-                    ),
-                    [],
-                    |r| r.get::<_, i64>(0),
-                )
-                .unwrap_or(0)
-                > 0;
-            if !present {
-                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl};"))
-                    .map_err(|e| format!("add {table}.{column}: {e}"))?;
-            }
-        }
-
-        // Migrate pre-existing telemetry.db files created with auto_vacuum = NONE (0).
-        let auto_vac: i64 = conn
-            .query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))
-            .unwrap_or(0);
-        if auto_vac != 2 {
-            let _ = conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;");
-        }
-
-        let scratch_conn = Arc::new(Mutex::new(conn));
+        let scratch_conn: Arc<Mutex<Option<Connection>>> = Arc::new(Mutex::new(None));
         let (writer_tx, writer_rx) = mpsc::sync_channel::<WriterCmd>(4096);
         let writer_conn = scratch_conn.clone();
         let max_bodies = scratch_max_bodies.max(1) as i64;
-        // The real floor lives in `Config::from_env` (1..=4096 MiB). Tests use small budgets.
         let max_body_bytes = scratch_max_body_bytes.max(1) as i64;
         let failed_writes = Arc::new(AtomicU64::new(0));
         let body_bytes = Arc::new(AtomicI64::new(0));
-
-        // Resume the byte budget after a restart: `/scratch` can survive a process crash.
-        let stored_bytes = scratch_conn
-            .lock()
-            .ok()
-            .and_then(|c| {
-                c.query_row(
-                    "SELECT IFNULL(SUM(bytes), 0) FROM body_captures",
-                    [],
-                    |row| row.get::<_, i64>(0),
-                )
-                .ok()
-            })
-            .unwrap_or(0);
-        body_bytes.store(stored_bytes.max(0), Ordering::Relaxed);
         let writer_body_bytes = body_bytes.clone();
         let writer_failed_writes = failed_writes.clone();
 
         let (live_tx, _) = broadcast::channel(256);
-        // The writer publishes to the Inspector only after the row commits, so the Inspector
-        // never shows a capture that scratch SQLite did not store.
         let writer_live_tx = live_tx.clone();
 
         std::thread::Builder::new()
@@ -187,21 +187,24 @@ impl TelemetryStore {
                     match cmd {
                         WriterCmd::RecordRequest(entry, body) => {
                             let written = match writer_conn.lock() {
-                                Ok(conn) => write_request_row(
-                                    &conn,
-                                    &entry,
-                                    body.as_deref(),
-                                    max_bodies,
-                                    max_body_bytes,
-                                    &writer_body_bytes,
-                                )
-                                .map_err(|e| {
-                                    note_write_failure(
-                                        &writer_failed_writes,
-                                        "telemetry: request row write",
-                                        &e,
-                                    );
-                                }),
+                                Ok(guard) => match guard.as_ref() {
+                                    Some(conn) => write_request_row(
+                                        conn,
+                                        &entry,
+                                        body.as_deref(),
+                                        max_bodies,
+                                        max_body_bytes,
+                                        &writer_body_bytes,
+                                    )
+                                    .map_err(|e| {
+                                        note_write_failure(
+                                            &writer_failed_writes,
+                                            "telemetry: request row write",
+                                            &e,
+                                        );
+                                    }),
+                                    None => Err(()),
+                                },
                                 Err(_) => {
                                     note_write_failure(
                                         &writer_failed_writes,
@@ -223,16 +226,18 @@ impl TelemetryStore {
                             actor,
                             message,
                         } => match writer_conn.lock() {
-                            Ok(conn) => {
-                                if let Err(e) = conn.execute(
-                                    "INSERT INTO audit_logs (ts, category, actor, message, flushed) VALUES (?1, ?2, ?3, ?4, 0)",
-                                    params![ts, category, actor, message],
-                                ) {
-                                    note_write_failure(
-                                        &writer_failed_writes,
-                                        "telemetry: audit row write",
-                                        &e.to_string(),
-                                    );
+                            Ok(guard) => {
+                                if let Some(conn) = guard.as_ref() {
+                                    if let Err(e) = conn.execute(
+                                        "INSERT INTO audit_logs (ts, category, actor, message, flushed) VALUES (?1, ?2, ?3, ?4, 0)",
+                                        params![ts, category, actor, message],
+                                    ) {
+                                        note_write_failure(
+                                            &writer_failed_writes,
+                                            "telemetry: audit row write",
+                                            &e.to_string(),
+                                        );
+                                    }
                                 }
                             }
                             Err(_) => {
@@ -255,8 +260,8 @@ impl TelemetryStore {
             scratch_conn,
             writer_tx,
             flush_lock: Arc::new(Mutex::new(())),
-            log_dir: log_dir.to_path_buf(),
-            archive_dir: archive_dir.to_path_buf(),
+            storage_paths: Arc::new(Mutex::new(None)),
+            logging_enabled: Arc::new(AtomicBool::new(false)),
             live_tx,
             metrics: Arc::new(Mutex::new(MetricsState::default())),
             owu_sync_ok: Arc::new(AtomicU64::new(0)),
@@ -265,6 +270,104 @@ impl TelemetryStore {
             dropped_writes: Arc::new(AtomicU64::new(0)),
             failed_writes,
             body_bytes,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn open(
+        scratch_dir: &Path,
+        log_dir: &Path,
+        archive_dir: &Path,
+        scratch_max_bodies: usize,
+        scratch_max_body_bytes: usize,
+    ) -> Result<Self, String> {
+        let store = Self::open_disabled(scratch_max_bodies, scratch_max_body_bytes)?;
+        store.configure_storage(scratch_dir, log_dir, archive_dir, false)?;
+        Ok(store)
+    }
+
+    pub fn configure_storage(
+        &self,
+        scratch_dir: &Path,
+        log_dir: &Path,
+        archive_dir: &Path,
+        use_delete_journal: bool,
+    ) -> Result<(), String> {
+        let _guard = self
+            .flush_lock
+            .lock()
+            .map_err(|_| "flush lock poisoned".to_string())?;
+        // Pause new writes and close any prior SQLite handle before opening the target DB,
+        // avoiding double-open SQLITE_BUSY on SMB and body_bytes races with the writer thread.
+        self.logging_enabled.store(false, Ordering::Release);
+        self.drain_pending_writes();
+        {
+            let mut sc = self
+                .scratch_conn
+                .lock()
+                .map_err(|_| "scratch mutex poisoned".to_string())?;
+            let _ = sc.take();
+        }
+        {
+            let mut sp = self
+                .storage_paths
+                .lock()
+                .map_err(|_| "storage paths mutex poisoned".to_string())?;
+            *sp = None;
+        }
+        self.body_bytes.store(0, Ordering::Relaxed);
+
+        std::fs::create_dir_all(log_dir).map_err(|e| format!("create log dir: {e}"))?;
+        std::fs::create_dir_all(archive_dir).map_err(|e| format!("create archive dir: {e}"))?;
+        let (conn, stored_bytes) = open_scratch_connection(scratch_dir, use_delete_journal)?;
+        {
+            let mut sc = self
+                .scratch_conn
+                .lock()
+                .map_err(|_| "scratch mutex poisoned".to_string())?;
+            *sc = Some(conn);
+            self.body_bytes.store(stored_bytes, Ordering::Relaxed);
+        }
+        {
+            let mut sp = self
+                .storage_paths
+                .lock()
+                .map_err(|_| "storage paths mutex poisoned".to_string())?;
+            *sp = Some(ActiveStoragePaths {
+                scratch_dir: scratch_dir.to_path_buf(),
+                log_dir: log_dir.to_path_buf(),
+                archive_dir: archive_dir.to_path_buf(),
+                use_delete_journal,
+            });
+        }
+        self.logging_enabled.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub fn disable_storage(&self) {
+        self.logging_enabled.store(false, Ordering::Release);
+        let _guard = self.flush_lock.lock();
+        // Re-assert false inside flush_lock so a racing configure_storage cannot leave
+        // logging_enabled=true with scratch_conn=None.
+        self.logging_enabled.store(false, Ordering::Release);
+        self.drain_pending_writes();
+        if let Ok(mut sc) = self.scratch_conn.lock() {
+            let _ = sc.take();
+        }
+        if let Ok(mut sp) = self.storage_paths.lock() {
+            *sp = None;
+        }
+        self.body_bytes.store(0, Ordering::Relaxed);
+    }
+
+    pub fn is_logging_enabled(&self) -> bool {
+        self.logging_enabled.load(Ordering::Acquire)
+    }
+
+    pub fn active_paths(&self) -> Option<(PathBuf, PathBuf, PathBuf)> {
+        self.storage_paths.lock().ok().and_then(|g| {
+            g.as_ref()
+                .map(|p| (p.scratch_dir.clone(), p.log_dir.clone(), p.archive_dir.clone()))
         })
     }
 
@@ -332,6 +435,9 @@ impl TelemetryStore {
             s.last_seen = std::time::Instant::now();
         }
 
+        if !self.is_logging_enabled() {
+            return;
+        }
         // The Inspector learns about this capture from the writer thread, after the row commits.
         if self
             .writer_tx
@@ -343,6 +449,9 @@ impl TelemetryStore {
     }
 
     pub fn record_audit(&self, category: &str, actor: &str, message: &str) {
+        if !self.is_logging_enabled() {
+            return;
+        }
         let ts = Utc::now().to_rfc3339();
         if self
             .writer_tx
@@ -500,9 +609,9 @@ mod tests {
             .scratch_conn
             .lock()
             .ok()
-            .and_then(|c| {
-                c.query_row("SELECT COUNT(*) FROM request_logs", [], |r| r.get::<_, i64>(0))
-                    .ok()
+            .and_then(|g| {
+                g.as_ref()
+                    .and_then(|c| c.query_row("SELECT COUNT(*) FROM request_logs", [], |r| r.get::<_, i64>(0)).ok())
             })
             .unwrap_or(-1)
     }
@@ -690,6 +799,8 @@ mod tests {
         let mode: i64 = store
             .scratch_conn
             .lock()
+            .unwrap()
+            .as_ref()
             .unwrap()
             .query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))
             .unwrap();

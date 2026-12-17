@@ -9,7 +9,10 @@ static LAST_WRITE_ERROR_SEC: AtomicI64 = AtomicI64::new(0);
 impl TelemetryStore {
     pub fn list_recent_requests(&self, limit: usize, client: Option<&str>) -> Vec<RequestLogEntry> {
         self.drain_pending_writes();
-        let Ok(conn) = self.scratch_conn.lock() else {
+        let Ok(guard) = self.scratch_conn.lock() else {
+            return vec![];
+        };
+        let Some(conn) = guard.as_ref() else {
             return vec![];
         };
         let sql = if client.is_some() {
@@ -58,7 +61,8 @@ impl TelemetryStore {
 
     pub fn get_body_capture(&self, request_id: &str) -> Option<BodyCapture> {
         self.drain_pending_writes();
-        let conn = self.scratch_conn.lock().ok()?;
+        let guard = self.scratch_conn.lock().ok()?;
+        let conn = guard.as_ref()?;
         conn.query_row(
             "SELECT request_id, ts, client_name, endpoint, requested_model, upstream_model, raw_request, rewritten_request, raw_response, status, ttft_ms, total_ms
              FROM body_captures WHERE request_id = ?1",
@@ -85,7 +89,10 @@ impl TelemetryStore {
 
     pub fn list_recent_audits(&self, limit: usize) -> Vec<AuditLogEntry> {
         self.drain_pending_writes();
-        let Ok(conn) = self.scratch_conn.lock() else {
+        let Ok(guard) = self.scratch_conn.lock() else {
+            return vec![];
+        };
+        let Some(conn) = guard.as_ref() else {
             return vec![];
         };
         let Ok(mut stmt) = conn.prepare(

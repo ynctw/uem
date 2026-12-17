@@ -3,6 +3,7 @@
 mod assets;
 mod auth;
 mod crud;
+mod modules_storage;
 mod ops;
 
 pub use assets::{serve_app_js, serve_index, serve_style_css};
@@ -15,6 +16,10 @@ pub use crud::{
     handle_list_clients, handle_list_exposures, handle_list_keys, handle_list_voice_aliases,
     handle_revoke_key, handle_upsert_alias, handle_upsert_backend, handle_upsert_client,
     handle_upsert_exposure, handle_upsert_voice_alias,
+};
+pub use modules_storage::{
+    handle_get_storage, handle_list_modules, handle_refresh_modules, handle_save_module_settings,
+    handle_set_storage, handle_test_storage,
 };
 pub use ops::{
     handle_flush_now, handle_get_body, handle_get_logs, handle_get_settings,

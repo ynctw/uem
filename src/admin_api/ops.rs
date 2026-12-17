@@ -25,13 +25,18 @@ use tokio_stream::wrappers::BroadcastStream;
 
 pub async fn handle_status(State(state): State<Arc<AppState>>, _actor: AdminActor) -> Response {
     let snap = state.db.snapshot();
+    let active_paths = state.telemetry.active_paths();
+    let healthy_backends_count = snap.backends.iter().filter(|b| b.enabled && b.healthy).count();
+    let mod_snap = state.modules.snapshot();
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
+        "logging_enabled": state.telemetry.is_logging_enabled(),
         "paths": {
             "data_dir": state.config.data_dir,
-            "scratch_dir": state.config.scratch_dir,
-            "log_dir": state.config.log_dir,
-            "archive_dir": state.config.archive_dir,
+            "modules_dir": state.config.modules_dir,
+            "scratch_dir": active_paths.as_ref().map(|p| p.0.clone()),
+            "log_dir": active_paths.as_ref().map(|p| p.1.clone()),
+            "archive_dir": active_paths.as_ref().map(|p| p.2.clone()),
         },
         "tls_enabled": state.config.tls_enabled(),
         "custom_ca_enabled": state.config.custom_ca_bundle.is_some(),
@@ -39,8 +44,13 @@ pub async fn handle_status(State(state): State<Arc<AppState>>, _actor: AdminActo
         "owu": state.db.get_owu_config(),
         "defaults": crate::defaults::defaults_json(),
         "backends_count": snap.backends.len(),
+        "healthy_backends_count": healthy_backends_count,
         "discovered_models_count": snap.discovered_models.len(),
+        "aliases_count": snap.model_aliases.len(),
+        "voice_aliases_count": snap.voice_aliases.len(),
         "clients_count": snap.clients.len(),
+        "exposures_count": snap.exposures.len(),
+        "modules_count": mod_snap.modules.iter().filter(|m| m.manifest.builtin.as_deref() != Some("owu")).count(),
     }))
     .into_response()
 }
@@ -164,6 +174,12 @@ pub async fn handle_owu_sync_now(
 }
 
 pub async fn handle_flush_now(State(state): State<Arc<AppState>>, AdminActor(actor): AdminActor) -> Response {
+    if !state.telemetry.is_logging_enabled() {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "logging is disabled; configure and verify Scratch and Log Storage in UEM Administration first",
+        );
+    }
     let ds = state.db.get_dynamic_settings();
     let telemetry = state.telemetry.clone();
     let db = state.db.clone();
@@ -219,6 +235,7 @@ pub async fn handle_get_logs(
     .await
     .unwrap_or_default();
     Json(json!({
+        "logging_enabled": state.telemetry.is_logging_enabled(),
         "requests": requests,
         "audits": audits,
     }))

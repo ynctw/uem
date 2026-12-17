@@ -567,3 +567,349 @@ async fn change_password_rejects_unauthenticated_before_json_parse() {
     let (status, _) = status_of(env.state.clone(), req).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
+
+
+#[tokio::test]
+async fn pcm_modules_refresh_and_secret_redaction_work() {
+    let env = TestEnv::new().await;
+    let mod_dir = env.dir.join("modules");
+    std::fs::create_dir_all(&mod_dir).unwrap();
+
+    // Initially empty
+    let (st, txt) = status_of(
+        env.state.clone(),
+        get_req("/api/admin/modules", Some(&env.admin_key)),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{txt}");
+    let body: serde_json::Value = serde_json::from_str(&txt).unwrap();
+    assert_eq!(body["modules"].as_array().unwrap().len(), 0);
+
+    // Drop a valid manifest + a broken one, then call refresh
+    std::fs::write(
+        mod_dir.join("coder.json"),
+        r#"{
+          "id": "coder-mod",
+          "name": "Coder Agent",
+          "description": "Custom module for coding agents",
+          "fields": [
+            {"key": "profile_mode", "label": "Mode", "type": "select", "options": ["fast", "deep"], "default": "fast"},
+            {"key": "hook_token", "label": "Hook Token", "type": "password"}
+          ]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(mod_dir.join("bad.json"), "{nope").unwrap();
+
+    let (st, txt) = status_of(
+        env.state.clone(),
+        post_json("/api/admin/modules/refresh", Some(&env.admin_key), json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{txt}");
+    let body: serde_json::Value = serde_json::from_str(&txt).unwrap();
+    assert_eq!(body["modules"].as_array().unwrap().len(), 1);
+    assert_eq!(body["errors"].as_array().unwrap().len(), 1);
+
+    // Save settings including a password field; password must be redacted on read
+    let (st, txt) = status_of(
+        env.state.clone(),
+        post_json(
+            "/api/admin/modules/coder-mod/settings",
+            Some(&env.admin_key),
+            json!({ "values": { "profile_mode": "deep", "hook_token": "top-secret-123" } }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{txt}");
+    let saved: serde_json::Value = serde_json::from_str(&txt).unwrap();
+    assert_eq!(saved["values"]["profile_mode"], "deep");
+    assert!(saved["values"].get("hook_token").is_none());
+    assert_eq!(saved["has_secrets"], json!(["hook_token"]));
+
+    // Clear secret explicitly
+    let (st, txt) = status_of(
+        env.state.clone(),
+        post_json(
+            "/api/admin/modules/coder-mod/settings",
+            Some(&env.admin_key),
+            json!({ "values": {}, "clear_fields": ["hook_token"] }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{txt}");
+    let cleared: serde_json::Value = serde_json::from_str(&txt).unwrap();
+    assert_eq!(cleared["has_secrets"], json!([]));
+}
+
+#[tokio::test]
+async fn storage_gating_requires_both_tests_green_before_enabling_logging() {
+    let env = TestEnv::new().await;
+    // Start disabled to mirror real boot behavior
+    env.telemetry.disable_storage();
+
+    // Flush must fail while logging is disabled
+    let (st, _) = status_of(
+        env.state.clone(),
+        post_json("/api/admin/flush", Some(&env.admin_key), json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Enabling without testing both paths must fail
+    let (st, _) = status_of(
+        env.state.clone(),
+        post_json(
+            "/api/admin/storage",
+            Some(&env.admin_key),
+            json!({ "logging_enabled": true }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let scratch_dir = env.dir.join("smb_scratch");
+    let log_dir = env.dir.join("smb_logs");
+
+    // Test scratch only -> enabling still fails
+    let (st, txt) = status_of(
+        env.state.clone(),
+        post_json(
+            "/api/admin/storage/test",
+            Some(&env.admin_key),
+            json!({ "target": "scratch", "path": scratch_dir.to_str().unwrap() }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{txt}");
+    let (st, _) = status_of(
+        env.state.clone(),
+        post_json(
+            "/api/admin/storage",
+            Some(&env.admin_key),
+            json!({ "logging_enabled": true }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Test logs -> now both green -> enabling succeeds and flush works
+    let (st, txt) = status_of(
+        env.state.clone(),
+        post_json(
+            "/api/admin/storage/test",
+            Some(&env.admin_key),
+            json!({ "target": "logs", "path": log_dir.to_str().unwrap() }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{txt}");
+
+    let (st, txt) = status_of(
+        env.state.clone(),
+        post_json(
+            "/api/admin/storage",
+            Some(&env.admin_key),
+            json!({ "logging_enabled": true }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{txt}");
+    let body: serde_json::Value = serde_json::from_str(&txt).unwrap();
+    assert_eq!(body["logging_enabled"], json!(true));
+    assert_eq!(body["active_logging_enabled"], json!(true));
+
+    let (st, txt) = status_of(
+        env.state.clone(),
+        post_json("/api/admin/flush", Some(&env.admin_key), json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{txt}");
+
+    // Changing log_path to an untested path must reject logging_enabled=true
+    let (st, _) = status_of(
+        env.state.clone(),
+        post_json(
+            "/api/admin/storage",
+            Some(&env.admin_key),
+            json!({ "log_path": env.dir.join("untested_logs").to_str().unwrap(), "logging_enabled": true }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn storage_rejects_local_filesystem_when_strict_network_mode_is_active() {
+    let env = TestEnv::new().await;
+    let mut cfg = env.state.config.clone();
+    cfg.allow_local_storage_for_tests = false;
+    let strict_state = std::sync::Arc::new(crate::proxy::AppState {
+        config: cfg,
+        db: env.state.db.clone(),
+        telemetry: env.state.telemetry.clone(),
+        modules: env.state.modules.clone(),
+        http: env.state.http.clone(),
+        router: env.state.router.clone(),
+        interceptor: env.state.interceptor.clone(),
+        settings_notify: env.state.settings_notify.clone(),
+        storage_lock: env.state.storage_lock.clone(),
+        login_semaphore: env.state.login_semaphore.clone(),
+        login_limit: env.state.login_limit.clone(),
+        inflight_streams: env.state.inflight_streams.clone(),
+        inflight_notify: env.state.inflight_notify.clone(),
+        stream_slots: env.state.stream_slots.clone(),
+        multipart_slots: env.state.multipart_slots.clone(),
+        draining: env.state.draining.clone(),
+        nonstream_timeout: env.state.nonstream_timeout,
+    });
+
+    let (st, txt) = status_of(
+        strict_state,
+        post_json(
+            "/api/admin/storage/test",
+            Some(&env.admin_key),
+            json!({ "target": "logs", "path": env.dir.to_str().unwrap() }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{txt}");
+    assert!(txt.contains("local filesystem"), "expected network-fs error, got: {txt}");
+}
+
+
+#[tokio::test]
+async fn pcm_required_fields_and_optional_number_clearing_enforced() {
+    let env = TestEnv::new().await;
+    let mod_dir = env.dir.join("modules");
+    std::fs::create_dir_all(&mod_dir).unwrap();
+    std::fs::write(
+        mod_dir.join("strict.json"),
+        r#"{
+          "id": "strict-mod",
+          "name": "Strict Module",
+          "fields": [
+            {"key": "req_text", "label": "Req Text", "type": "text", "required": true},
+            {"key": "req_pw", "label": "Req PW", "type": "password", "required": true},
+            {"key": "opt_num", "label": "Opt Num", "type": "number"}
+          ]
+        }"#,
+    )
+    .unwrap();
+    let (st, _) = status_of(
+        env.state.clone(),
+        post_json("/api/admin/modules/refresh", Some(&env.admin_key), json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Blank required text must fail
+    let (st, _) = status_of(
+        env.state.clone(),
+        post_json(
+            "/api/admin/modules/strict-mod/settings",
+            Some(&env.admin_key),
+            json!({ "values": { "req_text": "   ", "req_pw": "secret" } }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Missing required password must fail
+    let (st, _) = status_of(
+        env.state.clone(),
+        post_json(
+            "/api/admin/modules/strict-mod/settings",
+            Some(&env.admin_key),
+            json!({ "values": { "req_text": "ok" } }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Valid save with optional number
+    let (st, txt) = status_of(
+        env.state.clone(),
+        post_json(
+            "/api/admin/modules/strict-mod/settings",
+            Some(&env.admin_key),
+            json!({ "values": { "req_text": "ok", "req_pw": "secret", "opt_num": 42 } }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{txt}");
+
+    // Clearing required password must fail
+    let (st, _) = status_of(
+        env.state.clone(),
+        post_json(
+            "/api/admin/modules/strict-mod/settings",
+            Some(&env.admin_key),
+            json!({ "values": {}, "clear_fields": ["req_pw"] }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Clearing optional number must succeed and remove opt_num
+    let (st, txt) = status_of(
+        env.state.clone(),
+        post_json(
+            "/api/admin/modules/strict-mod/settings",
+            Some(&env.admin_key),
+            json!({ "values": {}, "clear_fields": ["opt_num"] }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{txt}");
+    let body: serde_json::Value = serde_json::from_str(&txt).unwrap();
+    assert!(body["values"].get("opt_num").is_none());
+}
+
+#[tokio::test]
+async fn storage_test_does_not_clobber_active_paths_while_logging_enabled() {
+    let env = TestEnv::new().await;
+    env.telemetry.disable_storage();
+
+    let s1 = env.dir.join("s1");
+    let l1 = env.dir.join("l1");
+    let s2 = env.dir.join("s2");
+
+    for (target, path) in [("scratch", &s1), ("logs", &l1)] {
+        let (st, txt) = status_of(
+            env.state.clone(),
+            post_json(
+                "/api/admin/storage/test",
+                Some(&env.admin_key),
+                json!({ "target": target, "path": path.to_str().unwrap() }),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{txt}");
+    }
+    let (st, txt) = status_of(
+        env.state.clone(),
+        post_json(
+            "/api/admin/storage",
+            Some(&env.admin_key),
+            json!({ "logging_enabled": true }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{txt}");
+
+    // Testing a new candidate scratch path while logging is active must NOT overwrite active scratch_path
+    let (st, txt) = status_of(
+        env.state.clone(),
+        post_json(
+            "/api/admin/storage/test",
+            Some(&env.admin_key),
+            json!({ "target": "scratch", "path": s2.to_str().unwrap() }),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{txt}");
+    let body: serde_json::Value = serde_json::from_str(&txt).unwrap();
+    assert_eq!(body["storage"]["scratch_path"], s1.to_str().unwrap());
+    assert_eq!(body["storage"]["scratch_verified_path"], s2.to_str().unwrap());
+}

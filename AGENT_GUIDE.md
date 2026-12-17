@@ -6,7 +6,7 @@ This guide is written for AI agents and automation scripts managing a running **
 - **Unified OpenAI-compatible surface** (`http://<uem-host>:8090/v1`): `/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/audio/voices` (`/v1/voices`), `/v1/images/generations`, `/v1/images/edits`, `/v1/videos/generations`, and `GET /v1/videos/generations/{id}` (with persistent job ownership enforcement in `/data/config.db`).
 - **Deterministic manual routing:** Resolves strictly by client exposure -> model alias -> voice alias (validated against client isolation) -> enabled discovered upstream model (healthy backends preferred deterministically).
 - **Discovery & Open WebUI sync:** Extracts live `n_ctx` (`meta.n_ctx`/`/props`, `n_ctx`/`/v1/status`, `max_model_len`, `/get_model_info`), unifies TTS voice discovery (`/v1/audio/voices`, `/v1/voices`, manual voices), enriches `/v1/models` per client profile, and non-destructively syncs `params.compact_token_threshold` + capabilities via `GET /api/v1/models/export` (fallback `/api/v1/models`) + `POST /api/v1/models/import`.
-- **Three-tier RAM-first telemetry:** Hot request stats (`request_logs`) and audit events (`audit_logs`) write asynchronously to `UEM_SCRATCH_DIR` (`/scratch` tmpfs), flush to date-bucketed JSONL in `UEM_LOG_DIR` (`/logs`) on `flush_interval_minutes` (default `720` = 12h) and after graceful drain on `SIGTERM`, and atomically stream-compress files older than `archive_after_days` (default `30`) to `UEM_ARCHIVE_DIR` (`/archive/*.jsonl.zst`). Opt-in raw body captures (`body_captures`) remain strictly in the `/scratch` tmpfs ring buffer (`UEM_SCRATCH_MAX_BODIES`) and are never written to `/logs` on SSD.
+- **Network-gated three-tier telemetry (disabled by default):** Logging and scratch persistence start **off** on fresh boot so nothing writes into container storage or WSL2 virtual disks. Once both network Scratch and Log Storage paths pass Test Read/Write in **UEM Administration** (or via `/api/admin/storage/test`), hot request stats (`request_logs`) and audit events (`audit_logs`) write asynchronously to SQLite (`PRAGMA journal_mode = DELETE` on SMB/NFS) in the verified Scratch path, flush to date-bucketed JSONL in the verified Log Storage path on `flush_interval_minutes` (default `720` = 12h) and after graceful drain on `SIGTERM`, and atomically stream-compress files older than `archive_after_days` (default `30`) to `<log_location>/archive/*.jsonl.zst`. Opt-in raw body captures (`body_captures`) stay in the scratch ring buffer (`UEM_SCRATCH_MAX_BODIES`) and are never flushed to JSONL.
 
 ## Authentication & Secret Handling
 - All `/api/admin/*` endpoints require an **admin Bearer key** (`uem_admin_...`) or a Web GUI `HttpOnly` session cookie.
@@ -69,7 +69,13 @@ them from there. Automation should read them from that endpoint instead of hardc
 | `POST /api/admin/settings` | Update dynamic settings (all 4 fields required): `{"global_capture_bodies": bool, "flush_interval_minutes": 1..=43200, "archive_after_days": 1..=3650, "poll_interval_seconds": 5..=86400}` |
 | `POST /api/admin/owu` | Update OWU config (required: `enabled`, `base_url`, `compact_ratio`, `sync_capabilities`; optional: `api_key`, `clear_api_key`, `client_id`) |
 | `POST /api/admin/owu/sync` | Trigger Open WebUI sync immediately |
-| `POST /api/admin/flush` | Flush `/scratch` -> `/logs` and archive old logs immediately |
+| `GET /api/admin/modules` | List loaded Per-Client Modules (`UEM_MODULES_DIR/*.json`), saved values (passwords redacted), and load errors |
+| `POST /api/admin/modules/refresh` | Re-scan `UEM_MODULES_DIR` for new/updated JSON module manifests without restarting UEM |
+| `POST /api/admin/modules/{id}/settings` | Save settings for module `{id}`: `{"values":{...},"clear_fields"?:\["secret_key"\]}` |
+| `GET /api/admin/storage` | Get Scratch & Log Storage paths, verification status, and `logging_enabled` state |
+| `POST /api/admin/storage/test` | Run live network-mount + read/write (+ SQLite for scratch) probe: `{"target":"scratch"\|"logs","path":"..."}` |
+| `POST /api/admin/storage` | Update paths and toggle logging (`{"scratch_path"?,"log_path"?,"logging_enabled":bool}`; requires both verified) |
+| `POST /api/admin/flush` | Flush scratch -> log storage and archive old logs immediately (`400` when logging is disabled) |
 | `GET /api/admin/logs?limit=100[&client=...]` | Query recent request stats and audit logs from `/scratch` |
 | `GET /api/admin/logs/{request_id}/body` | Fetch captured raw/rewritten request & raw response body from `/scratch` |
 | `GET /api/admin/inspector/stream` | Live SSE stream of captured request/response bodies |
@@ -120,6 +126,15 @@ uem ctl logs --limit 50 --client owu
 uem ctl body <REQUEST_ID>
 uem ctl inspect
 uem ctl change-password --username admin --new-password "new-strong-password"
+
+uem ctl modules
+uem ctl refresh-modules
+uem ctl set-module --id cline-agent --values '{"mode":"act"}'
+
+uem ctl storage
+uem ctl test-storage --target scratch --path '\\nas\uem\scratch'
+uem ctl test-storage --target logs --path '\\nas\uem\logs'
+uem ctl set-storage --logging-enabled true
 ```
 
 ## Metrics and log semantics
@@ -145,15 +160,15 @@ uem ctl change-password --username admin --new-password "new-strong-password"
 
 ## Scratch budgets and write accounting
 
-`/scratch` is a tmpfs. Two limits keep it from filling:
+Two limits keep the network scratch database bounded once logging is enabled:
 
 - `UEM_SCRATCH_MAX_BODIES` (default `2000`) caps the number of stored raw body captures.
 - `UEM_SCRATCH_MAX_BODY_MB` (default `256`) caps the total bytes of those captures. UEM deletes the
   oldest captures first, then returns freed pages to the operating system with
   `PRAGMA incremental_vacuum`.
 
-Keep the `/scratch` tmpfs size at least 2x `UEM_SCRATCH_MAX_BODY_MB`. SQLite needs the extra space
-for its WAL files and its page cache.
+On SMB/CIFS/NFS mounts, scratch SQLite opens in `PRAGMA journal_mode = DELETE` rather than WAL so
+shared-memory mmap locks never break over the network.
 
 The Prometheus surface reports the state of the scratch pipeline:
 
@@ -298,3 +313,75 @@ flags the operator typed on top. A rerun therefore never resets a flag the opera
 - A job created with an admin key stores `client_id = "__uem_admin__"`. That virtual id matches no
   exposure, so such a job gets no exposure `param_overrides`, and no `capture_bodies`. Any admin
   key may poll any job. All three points are intended behaviour.
+
+## Authoring Per-Client Modules (PCM) from Natural Language
+
+UEM's **Per-client Modules** tab renders the built-in **Open WebUI Sync** card plus any custom module cards defined as `*.json` files inside `UEM_MODULES_DIR` (default `/data/modules`). After writing or editing a module file, trigger `POST /api/admin/modules/refresh` (or `uem ctl refresh-modules` / the **Refresh Modules** button in the GUI) to load it live with zero restart.
+
+When a human admin asks you in natural language to create a Per-Client Module (for example: *"Create a module card for my Cline coding agent with a mode dropdown, max budget number, and an optional webhook secret"*), follow this schema and checklist:
+
+### Manifest JSON Schema (`<modules_dir>/<id>.json`)
+
+```json
+{
+  "id": "cline-agent",
+  "name": "Cline Coding Agent",
+  "description": "Per-client configuration card for the Cline VS Code extension.",
+  "client_id": null,
+  "enabled": true,
+  "version": "1.0",
+  "tags": ["coding", "ide"],
+  "notes": "Optional operator guidance rendered at the bottom of the card.",
+  "fields": [
+    {
+      "key": "mode",
+      "label": "Execution Mode",
+      "type": "select",
+      "options": ["plan", "act"],
+      "default": "plan",
+      "description": "Default workflow mode for this client."
+    },
+    {
+      "key": "max_context_tokens",
+      "label": "Context Cap",
+      "type": "number",
+      "default": 65536,
+      "placeholder": "65536"
+    },
+    {
+      "key": "auto_approve_reads",
+      "label": "Auto-Approve Read Tools",
+      "type": "boolean",
+      "default": true
+    },
+    {
+      "key": "webhook_secret",
+      "label": "Webhook Secret",
+      "type": "password",
+      "placeholder": "whsec_..."
+    },
+    {
+      "key": "extra_headers",
+      "label": "Extra Headers JSON",
+      "type": "json",
+      "default": {}
+    }
+  ]
+}
+```
+
+### Agent Authoring Rules
+- **File naming & limits:** Save as `<id>.json` inside `UEM_MODULES_DIR` (max `256 KiB`, ignore dotfiles).
+- **Identifiers:** `id` and every `fields[].key` must be `1..=64` lowercase ASCII letters, digits, `-`, or `_`, and unique across all manifests (`id`) and within each manifest (`key`).
+- **Supported `type` values:** `text`, `password`, `number`, `boolean`, `select` (requires non-empty `options` array), `textarea`, and `json`.
+- **Secrets (`password` fields):** Values are persisted in `config.db` and **never** returned in `GET /api/admin/modules` (the API returns `has_secrets: ["webhook_secret"]` instead). Leaving a password field blank on save preserves the stored secret; passing its key in `clear_fields` removes it.
+- **Customizing the built-in OWU card:** A manifest with `"builtin": "owu"` overrides the title and description of the built-in Open WebUI Sync card without duplicating it.
+- **Validation loop:** After writing the JSON file, always run `POST /api/admin/modules/refresh` (or `uem ctl refresh-modules`) and verify `errors` is empty and the new `id` appears in `modules`.
+
+## Network-Only Scratch & Log Storage (SMB/CIFS)
+
+- **Disabled by default:** On fresh boot, UEM starts with **logging and scratch persistence disabled** so nothing writes into the container overlay or WSL2 virtual disk. In-memory Prometheus metrics still operate normally.
+- **Network filesystem enforcement:** Both **Scratch Location** and **Log Storage Location** (in **UEM Administration**, or via `/api/admin/storage/*`) accept only network-backed mounts (`cifs`, `smb3`, `nfs`, `nfs4`, `fuse.sshfs`, `9p`) verified via `/proc/self/mountinfo`. Local container paths (`overlay`, `ext4`, `tmpfs`, etc.) are rejected.
+- **`UEM_SMB_MOUNT_MAP`:** Map container-mounted SMB shares so admins and agents can enter Windows UNC (`\\host\share\subpath`) or SMB URI (`smb://host/share/subpath`) paths directly, e.g.:
+  `UEM_SMB_MOUNT_MAP="\\10.57.1.10\uem=/mnt/smb/uem;smb://nas.local/logs=/mnt/smb/logs"`.
+- **Probe-gated activation:** Both locations must pass `POST /api/admin/storage/test` (which runs a live write/read/delete probe, plus a live SQLite `PRAGMA journal_mode=DELETE` open/write/read/cleanup check for `scratch`) before `logging_enabled: true` is accepted. Archive files are written under `<log_location>/archive`. Editing either path clears its verification until re-tested.
