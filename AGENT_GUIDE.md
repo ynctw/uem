@@ -221,11 +221,16 @@ flags the operator typed on top. A rerun therefore never resets a flag the opera
 - `GET /metrics` answers `404` when `UEM_METRICS_TOKEN` is unset. With a token set, the request needs
   `Authorization: Bearer <token>`. A wrong token gets `401`. UEM logs one `WARN` at boot when the
   variable is unset.
-- Admin routes accept an admin Bearer key or a session cookie. A valid client key gets `403`. A wrong
-  or revoked key gets `401`.
+- Admin routes (including `POST /api/auth/password`) accept an admin Bearer key or a session cookie
+  and enforce authentication before JSON body parsing. A valid client key gets `403`, and a missing,
+  wrong, or revoked credential gets `401` even if the request body is malformed.
 - `POST /api/auth/password` changes the password of the account the caller authenticated as. A session
   cannot point at another username; such a request gets `403`. A caller with an admin key must send
   `username`.
+- Admin database errors map by type: validation, `FOREIGN KEY`, `CHECK`, and `NOT NULL` errors return
+  `400`; missing records return `404`; SQLite `UNIQUE` / `PRIMARY KEY` collisions return `409`; and
+  unexpected internal database failures return `500` with a sanitized `{"error": "internal database error"}`
+  body (full details are written to server logs only).
 - Login attempts are limited both per `(source address, username)` (`UEM_LOGIN_RATE_PER_MIN`,
   default `10` per 60s) and per source IP (`3x` that limit). A full window gets `429` with
   `Retry-After`. UEM uses the real socket peer IP by default; set `UEM_TRUST_PROXY_HEADERS=1` behind
@@ -241,6 +246,9 @@ flags the operator typed on top. A rerun therefore never resets a flag the opera
   `UEM_BOOTSTRAP_LOG_SECRETS=1` to print the values as well; container logs persist, so prefer the
   file. The file lives in `/data`, so a volume backup keeps it. Delete it after you copy the
   values.
+- The embedded Web GUI serves `/` (showing the running `v<version>` on the login splash) along with
+  `/assets/style.css` and `/assets/app.js`, all with `Cache-Control: no-cache` and
+  `X-Content-Type-Options: nosniff`. The HTML response enforces `script-src 'self'` (no inline scripts).
 
 ## Discovery, snapshots, and single-flight passes
 
