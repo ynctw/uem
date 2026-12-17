@@ -1,6 +1,7 @@
 //! `kv_settings` documents: dynamic settings, the Open WebUI config, and the model ids the last
 //! Open WebUI sync imported.
 
+use super::error::DbError;
 use super::models::{DynamicSettings, OwuConfig};
 use super::ConfigDb;
 use chrono::Utc;
@@ -46,20 +47,20 @@ impl ConfigDb {
         self.snapshot().settings.clone()
     }
 
-    pub fn set_dynamic_settings(&self, ds: &DynamicSettings) -> Result<(), String> {
+    pub fn set_dynamic_settings(&self, ds: &DynamicSettings) -> Result<(), DbError> {
         {
             let conn = self.lock_conn()?;
             conn.execute(
                 "INSERT OR REPLACE INTO kv_settings (key, value) VALUES ('dynamic_settings', ?1)",
-                params![serde_json::to_string(ds).map_err(|e| e.to_string())?],
+                params![serde_json::to_string(ds)?],
             )
-            .map_err(|e| e.to_string())?;
+            ?;
         }
         self.reload_snapshot()?;
         Ok(())
     }
 
-    pub(super) fn serialize_owu_storage(cfg: &OwuConfig) -> Result<String, String> {
+    pub(super) fn serialize_owu_storage(cfg: &OwuConfig) -> Result<String, DbError> {
         serde_json::to_string(&json!({
             "enabled": cfg.enabled,
             "base_url": cfg.base_url,
@@ -70,7 +71,7 @@ impl ConfigDb {
             "last_sync_at": cfg.last_sync_at,
             "last_sync_status": cfg.last_sync_status,
         }))
-        .map_err(|e| e.to_string())
+        .map_err(DbError::from)
     }
 
     pub(super) fn read_owu_config_locked(conn: &Connection) -> OwuConfig {
@@ -104,13 +105,13 @@ impl ConfigDb {
 
     /// Saves OWU config atomically under a single DB lock.
     /// Preserves stored `api_key` if incoming `api_key` is empty unless `clear_api_key` is true.
-    pub fn set_owu_config(&self, incoming: &OwuConfig) -> Result<OwuConfig, String> {
+    pub fn set_owu_config(&self, incoming: &OwuConfig) -> Result<OwuConfig, DbError> {
         let base_trimmed = incoming.base_url.trim().trim_end_matches('/');
         if !base_trimmed.is_empty()
             && !base_trimmed.starts_with("http://")
             && !base_trimmed.starts_with("https://")
         {
-            return Err("Open WebUI base_url must start with http:// or https://".to_string());
+            return Err(DbError::invalid("Open WebUI base_url must start with http:// or https://"));
         }
         let conn = self.lock_conn()?;
         let clean_client_id = incoming
@@ -129,7 +130,7 @@ impl ConfigDb {
                 .map(|v| v != 0)
                 .unwrap_or(false);
             if !exists {
-                return Err(format!("Open WebUI client_id '{cid}' not found"));
+                return Err(DbError::invalid(format!("Open WebUI client_id '{cid}' not found")));
             }
         }
         let existing = Self::read_owu_config_locked(&conn);
@@ -159,7 +160,7 @@ impl ConfigDb {
             "INSERT OR REPLACE INTO kv_settings (key, value) VALUES ('owu_config', ?1)",
             params![Self::serialize_owu_storage(&merged)?],
         )
-        .map_err(|e| e.to_string())?;
+        ?;
         drop(conn);
         self.reload_snapshot()?;
         Ok(merged)

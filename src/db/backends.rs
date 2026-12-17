@@ -1,6 +1,7 @@
 //! Backend rows and their discovered models/voices. Updates use `UPDATE` in place so foreign
 //! keys never cascade unexpectedly.
 
+use super::error::DbError;
 use super::models::{Backend, DiscoveredModel, DiscoveredVoice};
 use super::ConfigDb;
 use chrono::Utc;
@@ -9,13 +10,13 @@ use serde_json::json;
 use uuid::Uuid;
 
 impl ConfigDb {
-    pub(super) fn read_backends_locked(conn: &Connection) -> Result<Vec<Backend>, String> {
+    pub(super) fn read_backends_locked(conn: &Connection) -> Result<Vec<Backend>, DbError> {
         let mut stmt = conn
             .prepare(
                 "SELECT id, name, kind, base_url, api_key, enabled, healthy, last_seen_at, last_error, manual_voices_json, created_at
                  FROM backends ORDER BY name ASC",
             )
-            .map_err(|e| e.to_string())?;
+            ?;
         let rows = stmt
             .query_map([], |r| {
                 let voices_str: String = r.get(9)?;
@@ -36,7 +37,7 @@ impl ConfigDb {
                     created_at: r.get(10)?,
                 })
             })
-            .map_err(|e| e.to_string())?;
+            ?;
         Ok(rows.filter_map(Result::ok).collect())
     }
 
@@ -62,15 +63,15 @@ impl ConfigDb {
         clear_api_key: bool,
         enabled: bool,
         manual_voices: Vec<String>,
-    ) -> Result<Backend, String> {
+    ) -> Result<Backend, DbError> {
         if name.trim().is_empty() {
-            return Err("backend name cannot be empty".to_string());
+            return Err(DbError::invalid("backend name cannot be empty"));
         }
         let clean_url = base_url.trim().trim_end_matches('/').to_string();
         if !clean_url.starts_with("http://") && !clean_url.starts_with("https://") {
-            return Err("backend base_url must start with http:// or https://".to_string());
+            return Err(DbError::invalid("backend base_url must start with http:// or https://"));
         }
-        let voices_json = serde_json::to_string(&manual_voices).map_err(|e| e.to_string())?;
+        let voices_json = serde_json::to_string(&manual_voices)?;
         let key_opt = if clear_api_key {
             None
         } else {
@@ -85,7 +86,7 @@ impl ConfigDb {
                         r.get(0)
                     })
                     .optional()
-                    .map_err(|e| e.to_string())?
+                    ?
                 } else {
                     conn.query_row(
                         "SELECT id FROM backends WHERE name = ?1",
@@ -93,7 +94,7 @@ impl ConfigDb {
                         |r| r.get(0),
                     )
                     .optional()
-                    .map_err(|e| e.to_string())?
+                    ?
                 };
 
             if let Some(eid) = existing_id {
@@ -102,13 +103,13 @@ impl ConfigDb {
                         "UPDATE backends SET name=?1, kind=?2, base_url=?3, api_key=NULL, enabled=?4, manual_voices_json=?5 WHERE id=?6",
                         params![name, kind, clean_url, enabled as i64, voices_json, eid],
                     )
-                    .map_err(|e| e.to_string())?;
+                    ?;
                 } else {
                     conn.execute(
                         "UPDATE backends SET name=?1, kind=?2, base_url=?3, api_key=COALESCE(?4, api_key), enabled=?5, manual_voices_json=?6 WHERE id=?7",
                         params![name, kind, clean_url, key_opt, enabled as i64, voices_json, eid],
                     )
-                    .map_err(|e| e.to_string())?;
+                    ?;
                 }
                 eid
             } else {
@@ -121,22 +122,22 @@ impl ConfigDb {
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8)",
                     params![new_id, name, kind, clean_url, key_opt, enabled as i64, voices_json, now],
                 )
-                .map_err(|e| e.to_string())?;
+                ?;
                 new_id
             }
         };
 
         self.reload_snapshot()?;
         self.get_backend(&target_id)
-            .ok_or_else(|| "backend not found after upsert".to_string())
+            .ok_or_else(|| DbError::internal("backend not found after upsert"))
     }
 
-    pub fn delete_backend(&self, id: &str) -> Result<bool, String> {
+    pub fn delete_backend(&self, id: &str) -> Result<bool, DbError> {
         let n = {
             let conn = self.lock_conn()?;
             let n = conn
                 .execute("DELETE FROM backends WHERE id = ?1", params![id])
-                .map_err(|e| e.to_string())?;
+                ?;
             // Job rows of a deleted backend could only ever answer 503.
             let _ = conn.execute("DELETE FROM video_jobs WHERE backend_id = ?1", params![id]);
             n
@@ -161,13 +162,13 @@ impl ConfigDb {
 
     pub(super) fn read_discovered_models_locked(
         conn: &Connection,
-    ) -> Result<Vec<DiscoveredModel>, String> {
+    ) -> Result<Vec<DiscoveredModel>, DbError> {
         let mut stmt = conn
             .prepare(
                 "SELECT backend_id, upstream_id, modality, context_length, max_output_tokens, raw_meta_json, updated_at
                  FROM discovered_models ORDER BY upstream_id ASC",
             )
-            .map_err(|e| e.to_string())?;
+            ?;
         let rows = stmt
             .query_map([], |r| {
                 let meta_s: String = r.get(5)?;
@@ -181,7 +182,7 @@ impl ConfigDb {
                     updated_at: r.get(6)?,
                 })
             })
-            .map_err(|e| e.to_string())?;
+            ?;
         Ok(rows.filter_map(Result::ok).collect())
     }
 
@@ -214,10 +215,10 @@ impl ConfigDb {
 
     pub(super) fn read_discovered_voices_locked(
         conn: &Connection,
-    ) -> Result<Vec<DiscoveredVoice>, String> {
+    ) -> Result<Vec<DiscoveredVoice>, DbError> {
         let mut stmt = conn
             .prepare("SELECT backend_id, upstream_voice, updated_at FROM discovered_voices ORDER BY upstream_voice ASC")
-            .map_err(|e| e.to_string())?;
+            ?;
         let rows = stmt
             .query_map([], |r| {
                 Ok(DiscoveredVoice {
@@ -226,7 +227,7 @@ impl ConfigDb {
                     updated_at: r.get(2)?,
                 })
             })
-            .map_err(|e| e.to_string())?;
+            ?;
         Ok(rows.filter_map(Result::ok).collect())
     }
 

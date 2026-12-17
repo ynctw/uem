@@ -1,9 +1,10 @@
 //! The config database schema. `open` runs this batch; tables appear once, foreign keys
 //! cascade discovery rows, and JSON columns carry the same defaults as the serde models.
 
+use super::error::DbError;
 use rusqlite::Connection;
 
-pub(super) fn init(conn: &Connection) -> Result<(), String> {
+pub(super) fn init(conn: &Connection) -> Result<(), DbError> {
     conn.execute_batch(
         "
         PRAGMA journal_mode = WAL;
@@ -122,5 +123,5 @@ pub(super) fn init(conn: &Connection) -> Result<(), String> {
         );
         ",
     )
-    .map_err(|e| format!("init config schema: {e}"))
+    .map_err(|e| DbError::internal(format!("init config schema: {e}")))
 }

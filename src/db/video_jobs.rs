@@ -1,5 +1,6 @@
 //! Persistent video job ownership: which backend minted a job id and which client may poll it.
 
+use super::error::DbError;
 use super::ConfigDb;
 use chrono::Utc;
 use rusqlite::params;
@@ -12,7 +13,7 @@ impl ConfigDb {
         job_id: &str,
         backend_id: &str,
         client_id: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), DbError> {
         let conn = self.lock_conn()?;
         let affected = conn
             .execute(
@@ -26,9 +27,9 @@ impl ConfigDb {
             )
             .map_err(|e| format!("record video job: {e}"))?;
         if affected == 0 {
-            return Err(format!(
+            return Err(DbError::Conflict(format!(
                 "video job id '{job_id}' already owned by another client"
-            ));
+            )));
         }
         let _ = conn.execute(
             "DELETE FROM video_jobs WHERE rowid <= (

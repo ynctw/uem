@@ -1,6 +1,7 @@
 //! Admin logins and API keys. Authentication reads the snapshot only; `last_used_at` updates
 //! are debounced and flushed in one transaction.
 
+use super::error::DbError;
 use super::models::ApiKeyRecord;
 use super::ConfigDb;
 use crate::auth::{generate_api_key, generate_secret_hex, hash_password, sha256_hex};
@@ -23,36 +24,36 @@ impl ConfigDb {
     }
 
     /// Atomically updates an existing admin user's password and rotates `session_secret`.
-    pub fn update_admin_password(&self, username: &str, new_password: &str) -> Result<(), String> {
+    pub fn update_admin_password(&self, username: &str, new_password: &str) -> Result<(), DbError> {
         let hash = hash_password(new_password)?;
         {
             let conn = self.lock_conn()?;
-            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            let tx = conn.unchecked_transaction()?;
             let n = tx
                 .execute(
                     "UPDATE admin_users SET password_hash = ?1 WHERE username = ?2",
                     params![hash, username],
                 )
-                .map_err(|e| e.to_string())?;
+                ?;
             if n == 0 {
-                return Err(format!("admin user '{username}' not found"));
+                return Err(DbError::not_found(format!("admin user '{username}' not found")));
             }
             let new_secret = generate_secret_hex(32);
             tx.execute(
                 "INSERT OR REPLACE INTO kv_settings (key, value) VALUES ('session_secret', ?1)",
                 params![new_secret],
             )
-            .map_err(|e| e.to_string())?;
-            tx.commit().map_err(|e| e.to_string())?;
+            ?;
+            tx.commit()?;
         }
         self.reload_snapshot()?;
         Ok(())
     }
 
-    pub(super) fn read_api_keys_locked(conn: &Connection) -> Result<Vec<ApiKeyRecord>, String> {
+    pub(super) fn read_api_keys_locked(conn: &Connection) -> Result<Vec<ApiKeyRecord>, DbError> {
         let mut stmt = conn
             .prepare("SELECT id, name, role, client_id, key_hash, key_prefix, enabled, created_at, last_used_at FROM api_keys ORDER BY created_at DESC")
-            .map_err(|e| e.to_string())?;
+            ?;
         let rows = stmt
             .query_map([], |r| {
                 Ok(ApiKeyRecord {
@@ -67,7 +68,7 @@ impl ConfigDb {
                     last_used_at: r.get(8)?,
                 })
             })
-            .map_err(|e| e.to_string())?;
+            ?;
         Ok(rows.filter_map(Result::ok).collect())
     }
 
@@ -83,7 +84,7 @@ impl ConfigDb {
         name: String,
         role: String,
         client_id: Option<String>,
-    ) -> Result<(ApiKeyRecord, String), String> {
+    ) -> Result<(ApiKeyRecord, String), DbError> {
         let prefix_tag = if role == "admin" {
             "uem_admin"
         } else {
@@ -99,7 +100,7 @@ impl ConfigDb {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)",
                 params![id, name, role, client_id, key_hash, key_prefix, now],
             )
-            .map_err(|e| e.to_string())?;
+            ?;
         }
         self.reload_snapshot()?;
         Ok((
@@ -118,11 +119,11 @@ impl ConfigDb {
         ))
     }
 
-    pub fn revoke_api_key(&self, id: &str) -> Result<bool, String> {
+    pub fn revoke_api_key(&self, id: &str) -> Result<bool, DbError> {
         let n = {
             let conn = self.lock_conn()?;
             conn.execute("DELETE FROM api_keys WHERE id = ?1", params![id])
-                .map_err(|e| e.to_string())?
+                ?
         };
         if n > 0 {
             self.reload_snapshot()?;

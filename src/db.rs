@@ -1,15 +1,18 @@
 //! Config database. The root keeps connection plumbing, the lock-free snapshot, and bootstrap;
-//! `db/models.rs` holds the row types, `db/schema.rs` the SQL, and `db/{backends,catalog,auth,
-//! kv,video_jobs}.rs` hold the repository methods.
+//! `db/models.rs` holds the row types, `db/schema.rs` the SQL, and `db/{backends,aliases,clients,auth,
+//! kv,video_jobs,error}.rs` hold the repository methods.
 
+mod aliases;
 mod auth;
 mod backends;
-mod catalog;
+mod clients;
+mod error;
 mod kv;
 mod models;
 mod schema;
 mod video_jobs;
 
+pub use error::DbError;
 pub use models::{
     Backend, ClientModelExposure, ClientProfile, ConfigSnapshot, DiscoveredModel, DynamicSettings,
     ModelAlias, OwuConfig, VoiceAlias,
@@ -32,7 +35,7 @@ pub struct ConfigDb {
 }
 
 impl ConfigDb {
-    pub fn open(path: &Path) -> Result<Self, String> {
+    pub fn open(path: &Path) -> Result<Self, DbError> {
         let conn = Connection::open(path).map_err(|e| format!("open config db: {e}"))?;
         schema::init(&conn)?;
 
@@ -73,20 +76,20 @@ impl ConfigDb {
         self.snapshot.load_full()
     }
 
-    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
+    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, DbError> {
         self.conn
             .lock()
-            .map_err(|_| "config db mutex poisoned".to_string())
+            .map_err(|_| DbError::internal("config db mutex poisoned"))
     }
 
-    pub fn reload_snapshot(&self) -> Result<(), String> {
+    pub fn reload_snapshot(&self) -> Result<(), DbError> {
         let conn = self.lock_conn()?;
         let snap = Self::build_snapshot_locked(&conn)?;
         self.snapshot.store(Arc::new(snap));
         Ok(())
     }
 
-    fn build_snapshot_locked(conn: &Connection) -> Result<ConfigSnapshot, String> {
+    fn build_snapshot_locked(conn: &Connection) -> Result<ConfigSnapshot, DbError> {
         let session_secret: String = conn
             .query_row(
                 "SELECT value FROM kv_settings WHERE key = 'session_secret'",
@@ -180,7 +183,7 @@ impl ConfigDb {
         flush_interval_minutes: u64,
         archive_after_days: u64,
         poll_interval_seconds: u64,
-    ) -> Result<(Option<String>, Option<String>), String> {
+    ) -> Result<(Option<String>, Option<String>), DbError> {
         let (generated_pw, generated_admin_key) = {
             let conn = self.lock_conn()?;
             let now = Utc::now().to_rfc3339();
@@ -192,14 +195,14 @@ impl ConfigDb {
                     |r| r.get(0),
                 )
                 .optional()
-                .map_err(|e| e.to_string())?;
+                ?;
             if has_secret.is_none() {
                 let secret = generate_secret_hex(32);
                 conn.execute(
                     "INSERT INTO kv_settings (key, value) VALUES ('session_secret', ?1)",
                     params![secret],
                 )
-                .map_err(|e| e.to_string())?;
+                ?;
             }
 
             let has_dyn: Option<String> = conn
@@ -209,7 +212,7 @@ impl ConfigDb {
                     |r| r.get(0),
                 )
                 .optional()
-                .map_err(|e| e.to_string())?;
+                ?;
             if has_dyn.is_none() {
                 let ds = DynamicSettings {
                     global_capture_bodies: false,
@@ -219,9 +222,9 @@ impl ConfigDb {
                 };
                 conn.execute(
                     "INSERT INTO kv_settings (key, value) VALUES ('dynamic_settings', ?1)",
-                    params![serde_json::to_string(&ds).map_err(|e| e.to_string())?],
+                    params![serde_json::to_string(&ds)?],
                 )
-                .map_err(|e| e.to_string())?;
+                ?;
             }
 
             let has_owu: Option<String> = conn
@@ -231,18 +234,18 @@ impl ConfigDb {
                     |r| r.get(0),
                 )
                 .optional()
-                .map_err(|e| e.to_string())?;
+                ?;
             if has_owu.is_none() {
                 conn.execute(
                     "INSERT INTO kv_settings (key, value) VALUES ('owu_config', ?1)",
                     params![Self::serialize_owu_storage(&Self::default_owu_config())?],
                 )
-                .map_err(|e| e.to_string())?;
+                ?;
             }
 
             let user_count: i64 = conn
                 .query_row("SELECT COUNT(*) FROM admin_users", [], |r| r.get(0))
-                .map_err(|e| e.to_string())?;
+                ?;
             let mut generated_pw = None;
             if user_count == 0 {
                 let pw = match admin_password_env {
@@ -258,12 +261,12 @@ impl ConfigDb {
                     "INSERT INTO admin_users (username, password_hash, created_at) VALUES (?1, ?2, ?3)",
                     params![admin_username, hash, now],
                 )
-                .map_err(|e| e.to_string())?;
+                ?;
             }
 
             let client_count: i64 = conn
                 .query_row("SELECT COUNT(*) FROM client_profiles", [], |r| r.get(0))
-                .map_err(|e| e.to_string())?;
+                ?;
             if client_count == 0 {
                 let cid = Uuid::new_v4().to_string();
                 conn.execute(
@@ -271,7 +274,7 @@ impl ConfigDb {
                      VALUES (?1, 'default', 'Default client profile', 1, 0, '{}', 1, ?2)",
                     params![cid, now],
                 )
-                .map_err(|e| e.to_string())?;
+                ?;
             }
 
             let admin_key_count: i64 = conn
@@ -280,7 +283,7 @@ impl ConfigDb {
                     [],
                     |r| r.get(0),
                 )
-                .map_err(|e| e.to_string())?;
+                ?;
             let mut generated_admin_key = None;
             if admin_key_count == 0 {
                 let (raw, hash, prefix) = generate_api_key("uem_admin");
@@ -290,7 +293,7 @@ impl ConfigDb {
                      VALUES (?1, 'bootstrap-admin', 'admin', NULL, ?2, ?3, 1, ?4)",
                     params![kid, hash, prefix, now],
                 )
-                .map_err(|e| e.to_string())?;
+                ?;
                 generated_admin_key = Some(raw);
             }
 
