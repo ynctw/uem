@@ -7,351 +7,915 @@
   <link rel="stylesheet" href="/assets/style.css?v={{UEM_VERSION}}" />
 </head>
 <body>
-  <div id="toast" class="hidden"></div>
+  <div id="toast" class="hidden" role="status" aria-live="polite"></div>
 
-  <div id="loginView" class="card" style="display:none">
-    <form id="loginBox">
-      <div class="row" style="justify-content:space-between; margin-bottom:12px">
-        <h2 style="margin:0">UEM Admin Login</h2>
-        <span class="pill info mono">v{{UEM_VERSION}}</span>
+  <!-- Login View -->
+  <div id="loginView" class="login-shell hidden">
+    <form id="loginBox" class="login-card">
+      <div class="login-head">
+        <h2>UEM Admin Console</h2>
+        <span class="tag info">v{{UEM_VERSION}}</span>
       </div>
-      <div class="row"><input id="loginUser" placeholder="Username" value="admin" style="width:100%" required /></div>
-      <div class="row"><input id="loginPass" type="password" placeholder="Password" style="width:100%" required /></div>
-      <div class="row"><button class="btn" type="submit" style="width:100%">Sign In</button></div>
-      <div id="loginErr" class="muted" style="color:var(--err)"></div>
+      <div class="field">
+        <label for="loginUser">Username</label>
+        <input id="loginUser" class="input-full" placeholder="admin" value="admin" autocomplete="username" required />
+      </div>
+      <div class="field">
+        <label for="loginPass">Password</label>
+        <input id="loginPass" class="input-full" type="password" placeholder="Enter admin password" autocomplete="current-password" required />
+      </div>
+      <div class="field">
+        <button class="btn input-full" id="btnLoginSubmit" type="submit">Sign In</button>
+      </div>
+      <div id="loginErr" class="err-text"></div>
     </form>
   </div>
 
-  <div id="appView" class="hidden">
-    <header>
-      <h1>UEM — Unified Endpoint Management</h1>
-      <div class="row" style="margin:0">
-        <span id="actorLabel" class="muted"></span>
-        <button class="btn sec" id="btnPoll">Poll Endpoints</button>
-        <button class="btn sec" id="btnLogout">Logout</button>
+  <!-- Main Application Shell -->
+  <div id="appView" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="brand">
+        <span class="brand-mark"><span class="brand-led" aria-hidden="true"></span>UEM</span>
+        <span class="tag">CONSOLE</span>
       </div>
-    </header>
-    <nav id="tabs">
-      <button class="active" data-tab="overview">Overview</button>
-      <button data-tab="pcm">Per-client Modules</button>
-      <button data-tab="backends">Engine Endpoints</button>
-      <button data-tab="aliases">Model Aliases</button>
-      <button data-tab="clients">Client Profiles</button>
-      <button data-tab="inspector">Stream Inspector</button>
-      <button data-tab="logs">Logs &amp; Storage</button>
-      <button data-tab="admin">UEM Administration</button>
-    </nav>
-
-    <main>
-      <div id="loadErr" class="card hidden" style="border-color:var(--err); color:var(--err)"></div>
-
-      <section id="tab-overview">
-        <div class="kpi-grid" id="overviewKpis">
-          <div class="kpi"><div class="kpi-label">Engine Endpoints</div><div class="kpi-val" id="kpiBackends">-</div></div>
-          <div class="kpi"><div class="kpi-label">Discovered Models</div><div class="kpi-val" id="kpiModels">-</div></div>
-          <div class="kpi"><div class="kpi-label">Model / Voice Aliases</div><div class="kpi-val" id="kpiAliases">-</div></div>
-          <div class="kpi"><div class="kpi-label">Client Profiles</div><div class="kpi-val" id="kpiClients">-</div></div>
-          <div class="kpi"><div class="kpi-label">Per-client Modules</div><div class="kpi-val" id="kpiModules">-</div></div>
-          <div class="kpi"><div class="kpi-label">Logging &amp; Scratch</div><div class="kpi-val" id="kpiLogging">-</div></div>
-          <div class="kpi"><div class="kpi-label">OWU Auto-Sync</div><div class="kpi-val" id="kpiOwu">-</div></div>
+      <nav id="tabs" class="nav-rail" aria-label="Primary Navigation">
+        <div class="nav-group">
+          <div class="nav-group-label">Monitor</div>
+          <button class="active" data-tab="overview">Overview</button>
+          <button data-tab="inspector">Stream Inspector</button>
+          <button data-tab="logs">Logs &amp; Storage</button>
         </div>
-        <div class="card">
-          <h2>System Status &amp; Active Paths</h2>
-          <pre id="statusPre">Loading...</pre>
+        <div class="nav-group">
+          <div class="nav-group-label">Routing</div>
+          <button data-tab="backends"><span class="nav-step">1</span>Engine Endpoints</button>
+          <button data-tab="aliases"><span class="nav-step">2</span>Model Aliases</button>
+          <button data-tab="clients"><span class="nav-step">3</span>Client Profiles</button>
+          <button data-tab="pcm"><span class="nav-step">4</span>Per-client Modules</button>
         </div>
-      </section>
+        <div class="nav-group">
+          <div class="nav-group-label">System</div>
+          <button data-tab="admin">UEM Administration</button>
+        </div>
+      </nav>
+    </aside>
 
-      <section id="tab-pcm" class="hidden">
-        <div class="card">
-          <div class="row" style="justify-content:space-between; margin-bottom:0">
+    <div class="workspace">
+      <header class="topbar">
+        <h1 class="topbar-title" id="viewTitle">Overview</h1>
+        <div class="topbar-actions">
+          <div class="topbar-telemetry">
+            <span id="hdrBackends" class="status-dot muted num">Endpoints -</span>
+            <span id="hdrLogging" class="tag">Logs -</span>
+          </div>
+          <button class="btn sec sm" id="btnPoll">Poll Endpoints</button>
+          <div class="actor-meta">
+            <span id="actorLabel" class="actor-name"></span>
+            <span id="appVersion" class="mono actor-version">v{{UEM_VERSION}}</span>
+          </div>
+          <button class="btn sec sm" id="btnLogout">Logout</button>
+        </div>
+      </header>
+
+      <main>
+        <div id="loadErr" class="callout err hidden" role="alert"></div>
+
+        <!-- 1. Overview -->
+        <section id="tab-overview">
+          <div class="kpi-grid" id="overviewKpis">
+            <div class="kpi">
+              <div class="kpi-label">Engine Endpoints</div>
+              <div class="kpi-val" id="kpiBackends">-</div>
+              <div class="kpi-sub" id="kpiBackendsSub">Loading...</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-label">Model Aliases</div>
+              <div class="kpi-val" id="kpiAliases">-</div>
+              <div class="kpi-sub" id="kpiAliasesSub">Loading...</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-label">Client Profiles</div>
+              <div class="kpi-val" id="kpiClients">-</div>
+              <div class="kpi-sub" id="kpiClientsSub">Loading...</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-label">Logging &amp; Scratch</div>
+              <div class="kpi-val" id="kpiLogging">-</div>
+              <div class="kpi-sub" id="kpiLoggingSub">Loading...</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Routing Pipeline Health</h2>
+              <div class="card-head-tools">
+                <span id="ovStorageSummary" class="muted mono"></span>
+                <button class="btn sec sm" data-nav-tab="backends">Manage Endpoints</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Endpoint</th>
+                    <th>Kind</th>
+                    <th>URL</th>
+                    <th>State</th>
+                    <th class="th-right">Models</th>
+                    <th class="th-right">Voices</th>
+                  </tr>
+                </thead>
+                <tbody id="ovBackendsTbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <details class="disclosure">
+            <summary>Raw System Status JSON</summary>
+            <div class="disclosure-body">
+              <pre id="statusPre">Loading...</pre>
+            </div>
+          </details>
+        </section>
+
+        <!-- 2. Per-client Modules -->
+        <section id="tab-pcm" class="hidden">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>Per-client Modules</h2>
+                <div class="muted">JSON module manifests loaded from <span id="pcmDirLabel" class="mono">-</span></div>
+              </div>
+              <div class="card-head-tools">
+                <button class="btn sec" id="btnRefreshModules">Refresh Modules</button>
+              </div>
+            </div>
+            <div id="pcmErrors" class="callout err hidden" role="alert"></div>
+          </div>
+
+          <div class="grid2" id="pcmGrid">
+            <div class="card" id="owuModuleCard">
+              <div class="card-head">
+                <h2 id="owuCardTitle">Open WebUI Sync</h2>
+                <span class="tag info">built-in</span>
+              </div>
+              <div class="card-subtitle" id="owuCardDesc">Syncs live model context lengths and capabilities into Open WebUI.</div>
+
+              <div class="field">
+                <div class="check-row">
+                  <label class="check-label"><input type="checkbox" id="owuEnabled" /> Enable Auto-Sync</label>
+                  <label class="check-label"><input type="checkbox" id="owuCaps" /> Sync Capabilities</label>
+                  <label class="check-label"><input type="checkbox" id="owuClearKey" /> Clear Stored Key</label>
+                </div>
+              </div>
+              <div class="field">
+                <label for="owuUrl">Open WebUI Base URL</label>
+                <input id="owuUrl" class="input-full" placeholder="http://open-webui:8080" />
+              </div>
+              <div class="field">
+                <label for="owuKey">Open WebUI API Key</label>
+                <input id="owuKey" class="input-full" type="password" placeholder="Leave blank to keep stored key" />
+              </div>
+              <div class="form-grid">
+                <div class="field">
+                  <label for="owuRatio">Compact Ratio (0.1–1.0)</label>
+                  <input id="owuRatio" type="number" step="0.05" min="0.1" max="1.0" value="1.0" />
+                  <span class="field-hint">Fraction of discovered n_ctx pushed as OWU compact_token_threshold.</span>
+                </div>
+                <div class="field">
+                  <label for="owuClient">Client Profile Scope</label>
+                  <select id="owuClient"></select>
+                  <span class="field-hint">Optional: limit synced models to one client profile.</span>
+                </div>
+              </div>
+              <div class="row">
+                <button class="btn" id="btnSaveOwu">Save OWU Config</button>
+                <button class="btn sec" id="btnSyncOwu">Sync OWU Now</button>
+              </div>
+              <div id="owuMsg" class="muted"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 3. Engine Endpoints -->
+        <section id="tab-backends" class="hidden">
+          <div class="card">
+            <div class="card-head">
+              <h2>Configured Engine Endpoints</h2>
+              <div class="card-head-tools">
+                <label class="muted" for="setPoll">Poll Interval (sec)</label>
+                <input id="setPoll" class="input-sm num" type="number" min="5" max="86400" />
+                <button class="btn sec sm" id="btnSavePoll">Save Poll</button>
+                <button class="btn" id="btnOpenAddBackend">+ Add Endpoint</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Name</th>
+                    <th>Kind</th>
+                    <th>URL</th>
+                    <th>Enabled</th>
+                    <th>Health</th>
+                    <th class="th-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="backendsTbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="grid2">
+            <div class="card">
+              <div class="card-head">
+                <h2>Discovered Models</h2>
+                <span class="muted">Click + Alias to expose under Model Aliases</span>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Upstream Model</th>
+                      <th>Modality</th>
+                      <th class="th-right">n_ctx</th>
+                      <th>Endpoint</th>
+                      <th class="th-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody id="discModelsTbody"></tbody>
+                </table>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-head">
+                <h2>Discovered TTS Voices</h2>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Voice</th>
+                      <th>Endpoint</th>
+                      <th>Updated</th>
+                    </tr>
+                  </thead>
+                  <tbody id="discVoicesTbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 4. Model Aliases -->
+        <section id="tab-aliases" class="hidden">
+          <div class="card">
+            <div class="card-head">
+              <h2>Model Aliases</h2>
+              <div class="card-head-tools">
+                <button class="btn" id="btnOpenAddAlias">+ Add Alias</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Alias</th>
+                    <th>Endpoint</th>
+                    <th>Upstream Model</th>
+                    <th>Modality</th>
+                    <th>Enabled</th>
+                    <th class="th-right">Context</th>
+                    <th>Defaults</th>
+                    <th class="th-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="aliasesTbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>TTS Voice Aliases</h2>
+              <div class="card-head-tools">
+                <button class="btn" id="btnOpenAddVoice">+ Add Voice Alias</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Alias</th>
+                    <th>Upstream Voice</th>
+                    <th>Upstream Model</th>
+                    <th>Enabled</th>
+                    <th>Endpoint</th>
+                    <th class="th-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="voicesTbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- 5. Client Profiles -->
+        <section id="tab-clients" class="hidden">
+          <div class="card">
+            <div class="card-head">
+              <h2>Client Profiles</h2>
+              <div class="card-head-tools">
+                <button class="btn" id="btnOpenAddClient">+ Add Client</button>
+              </div>
+            </div>
+            <div class="card-subtitle">When <strong>Allow All Models</strong> is ON, the client sees all enabled aliases plus any per-client exposure overrides below. Turn it OFF to restrict the client strictly to listed exposures.</div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Name</th>
+                    <th>Description</th>
+                    <th>Enabled</th>
+                    <th>Allow All</th>
+                    <th>Capture</th>
+                    <th>Defaults</th>
+                    <th class="th-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="clientsTbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Per-Client Model Exposures &amp; Enrichment</h2>
+              <div class="card-head-tools">
+                <label class="muted" for="expClientFilter">Filter</label>
+                <select id="expClientFilter" class="input-md"></select>
+                <button class="btn" id="btnOpenAddExposure">+ Add Exposure</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Client</th>
+                    <th>Model</th>
+                    <th>Enabled</th>
+                    <th>In / Out</th>
+                    <th class="th-right">n_ctx</th>
+                    <th>Overrides</th>
+                    <th class="th-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="exposuresTbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Client API Keys (<span class="mono">uem_client_...</span>)</h2>
+            </div>
+            <div class="row">
+              <input id="ckName" class="input-md" aria-label="Client API key label" placeholder="Key label (e.g. owu-prod)" />
+              <select id="kClientId" class="grow" aria-label="Client profile for API key"></select>
+              <button class="btn" id="btnCreateClientKey">Generate Client Key</button>
+            </div>
+            <div id="newClientKeyBox" class="callout ok secret-reveal hidden">
+              <div class="secret-reveal-head">
+                <strong>Copy this client key now (shown once)</strong>
+                <div class="card-head-tools">
+                  <button class="btn sec sm" id="btnCopyClientKey">Copy</button>
+                  <button class="btn ghost sm" id="btnDismissClientKey">Dismiss</button>
+                </div>
+              </div>
+              <pre id="newClientKeyVal" class="mono"></pre>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Name</th>
+                    <th>Prefix</th>
+                    <th>Client</th>
+                    <th>Last Used</th>
+                    <th class="th-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="clientKeysTbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- 6. Stream Inspector -->
+        <section id="tab-inspector" class="hidden">
+          <div id="inspPrereqBanner" class="callout warn hidden">
             <div>
-              <h2 style="margin-bottom:4px">Per-client Modules</h2>
-              <span class="muted">JSON module definitions loaded from <span id="pcmDirLabel" class="mono">-</span></span>
+              <strong>Live capture prerequisites not active.</strong>
+              <span id="inspPrereqText" class="muted"></span>
             </div>
-            <button class="btn sec" id="btnRefreshModules">Refresh Modules</button>
+            <button class="btn sec sm" data-nav-tab="admin">Open Administration</button>
           </div>
-          <div id="pcmErrors" class="hidden" style="margin-top:10px; color:var(--err)"></div>
-        </div>
-
-        <div class="grid2" id="pcmCardsContainer">
-          <div class="card" id="owuModuleCard">
-            <div class="row" style="justify-content:space-between; margin-bottom:8px">
-              <h2 style="margin:0" id="owuCardTitle">Open WebUI Sync</h2>
-              <span class="pill info">built-in</span>
+          <div class="card">
+            <div class="card-head">
+              <h2>Stream Inspector — Live SSE Capture</h2>
+              <div class="card-head-tools">
+                <span id="inspStatus" class="status-dot muted">Disconnected</span>
+                <button class="btn sm" id="btnInspStart">Connect</button>
+                <button class="btn sec sm" id="btnInspStop">Disconnect</button>
+                <button class="btn ghost sm" id="btnInspClear">Clear</button>
+              </div>
             </div>
-            <div class="muted" id="owuCardDesc" style="margin-bottom:10px">Syncs live model context lengths and capabilities into Open WebUI.</div>
-            <div class="row">
-              <label><input type="checkbox" id="owuEnabled" /> Enable Auto-Sync</label>
-              <label><input type="checkbox" id="owuCaps" /> Sync Capabilities</label>
-              <label><input type="checkbox" id="owuClearKey" /> Clear Stored Key</label>
-            </div>
-            <div class="row"><input id="owuUrl" placeholder="http://open-webui:8080" style="width:100%" /></div>
-            <div class="row"><input id="owuKey" type="password" placeholder="OWU API Key (leave blank to keep stored)" style="width:100%" /></div>
-            <div class="row">
-              <label class="muted">Compact Ratio (0.1-1.0):</label>
-              <input id="owuRatio" type="number" step="0.05" min="0.1" max="1.0" value="1.0" style="width:90px" />
-              <label class="muted">Client Profile ID (optional):</label>
-              <select id="owuClient" style="flex:1"></select>
-            </div>
-            <div class="row">
-              <button class="btn" id="btnSaveOwu">Save OWU Config</button>
-              <button class="btn sec" id="btnSyncOwu">Sync OWU Now</button>
-            </div>
-            <div id="owuMsg" class="muted"></div>
+            <div class="card-subtitle" id="inspHint">Streams captured requests in real time when Logging is enabled in UEM Administration and Capture Bodies is enabled globally or on the client profile.</div>
+            <div id="liveList" class="insp-list"></div>
           </div>
-        </div>
-        <div class="grid2" id="pcmCustomGrid"></div>
-      </section>
+        </section>
 
-      <section id="tab-backends" class="hidden">
-        <div class="card">
-          <h2>Add / Update Engine Endpoint</h2>
-          <div class="row">
-            <input type="hidden" id="bId" />
-            <input id="bName" placeholder="Name (e.g. basalt-5090)" />
+        <!-- 7. Logs & Storage -->
+        <section id="tab-logs" class="hidden">
+          <div id="logsDisabledBanner" class="callout warn hidden">
+            <div>
+              <strong>Logging &amp; Scratch storage is disabled.</strong>
+              <span class="muted">Configure and test both network Scratch and Log Storage locations in UEM Administration to enable logging.</span>
+            </div>
+            <button class="btn sec sm" data-nav-tab="admin">Configure Storage</button>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Telemetry &amp; Flush Settings</h2>
+              <div class="card-head-tools">
+                <button class="btn sec sm" id="btnFlush">Flush Scratch</button>
+              </div>
+            </div>
+            <div class="row">
+              <label class="check-label"><input type="checkbox" id="setCapture" /> Global Capture Bodies</label>
+              <label class="muted" for="setFlush">Flush (min)</label>
+              <input id="setFlush" class="input-sm num" type="number" min="1" max="43200" />
+              <label class="muted" for="setArchive">Archive (days)</label>
+              <input id="setArchive" class="input-sm num" type="number" min="1" max="3650" />
+              <button class="btn sm" id="btnSaveSettings">Save</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Recent Requests (Scratch)</h2>
+              <div class="card-head-tools">
+                <input id="logClientFilter" class="input-md" aria-label="Filter recent requests by client name" placeholder="Filter by client name (Enter)" />
+                <button class="btn sec sm" id="btnRefreshLogs">Refresh</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Time</th>
+                    <th>Client</th>
+                    <th>Endpoint</th>
+                    <th>Model &rarr; Upstream</th>
+                    <th>Status</th>
+                    <th class="th-right">TTFT / Total</th>
+                    <th class="th-right">Tokens</th>
+                    <th class="th-right">Body</th>
+                  </tr>
+                </thead>
+                <tbody id="reqLogsTbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Audit &amp; Sync Events</h2>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Time</th>
+                    <th>Category</th>
+                    <th>Actor</th>
+                    <th>Message</th>
+                  </tr>
+                </thead>
+                <tbody id="auditLogsTbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- 8. UEM Administration -->
+        <section id="tab-admin" class="hidden">
+          <div class="card">
+            <div class="card-head">
+              <h2>Scratch &amp; Log Storage (Network / SMB Only)</h2>
+            </div>
+            <div class="card-subtitle">
+              Both locations must resolve to a network mount (SMB/CIFS/NFS via <span class="mono">\\host\share\path</span>, <span class="mono">smb://host/share/path</span> mapped in <span class="mono">UEM_SMB_MOUNT_MAP</span>, or a mounted network path). Logging &amp; Scratch remain disabled until both pass Read/Write testing.
+            </div>
+            <div class="storage-row">
+              <label for="stScratchPath">Scratch Location</label>
+              <input id="stScratchPath" class="mono" placeholder="\\nas\uem\scratch or /mnt/smb/uem/scratch" />
+              <button class="btn sec sm" id="btnTestScratch">Test Read/Write</button>
+              <span id="stScratchPill" class="pill warn">Untested</span>
+            </div>
+            <div class="storage-row">
+              <label for="stLogPath">Log Storage Location</label>
+              <input id="stLogPath" class="mono" placeholder="\\nas\uem\logs or /mnt/smb/uem/logs" />
+              <button class="btn sec sm" id="btnTestLogs">Test Read/Write</button>
+              <span id="stLogPill" class="pill warn">Untested</span>
+            </div>
+            <div class="toolbar-strip">
+              <label class="check-label"><input type="checkbox" id="stLoggingEnabled" disabled /> Enable Logging (includes Scratch)</label>
+              <span id="stStorageMeta" class="muted"></span>
+              <button class="btn sm" id="btnSaveStorage">Apply Storage Settings</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>UEM Management Bearer Tokens (<span class="mono">uem_admin_...</span>)</h2>
+            </div>
+            <div class="row">
+              <input id="akName" class="grow" aria-label="Admin bearer token label" placeholder="Admin token label (e.g. cosmos-agent, cli-ops)" />
+              <button class="btn" id="btnCreateAdminKey">Generate Admin Token</button>
+            </div>
+            <div id="newAdminKeyBox" class="callout ok secret-reveal hidden">
+              <div class="secret-reveal-head">
+                <strong>Copy this admin token now (shown once)</strong>
+                <div class="card-head-tools">
+                  <button class="btn sec sm" id="btnCopyAdminKey">Copy</button>
+                  <button class="btn ghost sm" id="btnDismissAdminKey">Dismiss</button>
+                </div>
+              </div>
+              <pre id="newAdminKeyVal" class="mono"></pre>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Name</th>
+                    <th>Prefix</th>
+                    <th>Last Used</th>
+                    <th class="th-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="adminKeysTbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Change Admin Password</h2>
+            </div>
+            <form id="formChangePw">
+              <div class="form-grid">
+                <div class="field">
+                  <label for="pwUser">Target Admin Username</label>
+                  <input id="pwUser" value="admin" required />
+                </div>
+                <div class="field">
+                  <label for="pwCur">Current Password</label>
+                  <input id="pwCur" type="password" placeholder="Current password" autocomplete="current-password" required />
+                </div>
+                <div class="field span-2">
+                  <label for="pwNew">New Password (8+ characters)</label>
+                  <input id="pwNew" type="password" placeholder="New password" autocomplete="new-password" required minlength="8" />
+                </div>
+              </div>
+              <div class="row">
+                <button type="submit" class="btn sec" id="btnChangePw">Update Password</button>
+              </div>
+            </form>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Shared autocomplete datalists -->
+  <datalist id="dlModels"></datalist>
+  <datalist id="dlVoices"></datalist>
+
+  <!-- Dialog: Engine Endpoint -->
+  <dialog id="dlgBackend" class="modal" aria-labelledby="dlgBackendTitle">
+    <form id="formBackend" class="modal-inner" method="dialog">
+      <div class="modal-head">
+        <h3 id="dlgBackendTitle">Add Engine Endpoint</h3>
+        <button type="button" class="btn ghost sm" data-close-dialog="dlgBackend">Close</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="bId" />
+        <div class="form-grid">
+          <div class="field">
+            <label for="bName">Name</label>
+            <input id="bName" placeholder="e.g. basalt-5090" required />
+          </div>
+          <div class="field">
+            <label for="bKind">Engine Kind</label>
             <select id="bKind">
-              <option value="llamacpp">llamacpp</option><option value="basalt">basalt</option>
-              <option value="vllm">vllm</option><option value="sglang">sglang</option>
-              <option value="tts">tts</option><option value="asr">asr</option>
-              <option value="image">image</option><option value="video">video</option>
+              <option value="llamacpp">llamacpp</option>
+              <option value="basalt">basalt</option>
+              <option value="vllm">vllm</option>
+              <option value="sglang">sglang</option>
+              <option value="tts">tts</option>
+              <option value="asr">asr</option>
+              <option value="image">image</option>
+              <option value="video">video</option>
               <option value="generic">generic</option>
             </select>
-            <input id="bUrl" placeholder="http://10.57.1.50:8080" style="flex:1; min-width:220px" />
-            <input id="bKey" type="password" placeholder="API Key (blank keeps existing)" />
-            <input id="bVoices" placeholder="Manual voices (comma-sep)" />
-            <label><input type="checkbox" id="bClearKey" /> Clear Key</label>
-            <label><input type="checkbox" id="bEnabled" checked /> Enabled</label>
-            <button class="btn" id="btnAddBackend">Save Endpoint</button>
-            <button class="btn sec" id="btnResetBackend">New</button>
+          </div>
+          <div class="field span-2">
+            <label for="bUrl">Base URL</label>
+            <input id="bUrl" class="mono" placeholder="http://10.57.1.50:8080" required />
+          </div>
+          <div class="field span-2">
+            <label for="bKey">API Key (optional)</label>
+            <input id="bKey" type="password" placeholder="Leave blank to keep existing key" />
+          </div>
+          <div class="field span-2 hidden" id="bVoicesField">
+            <label for="bVoices">Manual TTS Voices (comma-separated)</label>
+            <input id="bVoices" placeholder="e.g. af_heart, zf_xiaobei" />
+            <span class="field-hint">Supplement voices discovered via /v1/audio/voices or /v1/voices.</span>
           </div>
         </div>
-        <div class="card">
-          <h2>Configured Engine Endpoints</h2>
-          <table><thead><tr><th>Name</th><th>Kind</th><th>URL</th><th>Enabled</th><th>Status</th><th>ID</th><th></th></tr></thead>
-            <tbody id="backendsTbody"></tbody></table>
+        <div class="check-row">
+          <label class="check-label"><input type="checkbox" id="bEnabled" checked /> Enabled</label>
+          <label class="check-label hidden" id="bClearKeyField"><input type="checkbox" id="bClearKey" /> Clear Stored API Key</label>
         </div>
-        <div class="grid2">
-          <div class="card">
-            <h2>Discovered Models</h2>
-            <table><thead><tr><th>Upstream Model</th><th>Modality</th><th>n_ctx</th><th>Backend ID</th></tr></thead>
-              <tbody id="discModelsTbody"></tbody></table>
-          </div>
-          <div class="card">
-            <h2>Discovered TTS Voices</h2>
-            <table><thead><tr><th>Voice</th><th>Backend ID</th><th>Updated</th></tr></thead>
-              <tbody id="discVoicesTbody"></tbody></table>
-          </div>
-        </div>
-      </section>
+      </div>
+      <div class="modal-foot">
+        <span id="errBackend" class="modal-err" role="alert"></span>
+        <button type="button" class="btn sec" data-close-dialog="dlgBackend">Cancel</button>
+        <button type="submit" class="btn" id="btnAddBackend">Save Endpoint</button>
+      </div>
+    </form>
+  </dialog>
 
-      <section id="tab-aliases" class="hidden">
-        <div class="card">
-          <h2>Add / Update Model Alias</h2>
-          <div class="row">
-            <input type="hidden" id="aId" />
-            <input id="aName" placeholder="Alias (e.g. flash-next)" />
-            <select id="aBackend"></select>
-            <input id="aUpstream" placeholder="Upstream model ID" />
+  <!-- Dialog: Model Alias -->
+  <dialog id="dlgAlias" class="modal" aria-labelledby="dlgAliasTitle">
+    <form id="formAlias" class="modal-inner" method="dialog">
+      <div class="modal-head">
+        <h3 id="dlgAliasTitle">Add Model Alias</h3>
+        <button type="button" class="btn ghost sm" data-close-dialog="dlgAlias">Close</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="aId" />
+        <div class="form-grid">
+          <div class="field">
+            <label for="aName">Alias Name</label>
+            <input id="aName" class="mono" placeholder="e.g. flash-next" required />
+          </div>
+          <div class="field">
+            <label for="aBackend">Engine Endpoint</label>
+            <select id="aBackend" required></select>
+          </div>
+          <div class="field">
+            <label for="aUpstream">Upstream Model ID</label>
+            <input id="aUpstream" class="mono" list="dlModels" placeholder="Select or type upstream model ID" required />
+          </div>
+          <div class="field">
+            <label for="aModality">Modality</label>
             <select id="aModality">
-              <option value="text">text</option><option value="embedding">embedding</option>
-              <option value="tts">tts</option><option value="asr">asr</option>
-              <option value="image">image</option><option value="video">video</option>
+              <option value="text">text</option>
+              <option value="embedding">embedding</option>
+              <option value="tts">tts</option>
+              <option value="asr">asr</option>
+              <option value="image">image</option>
+              <option value="video">video</option>
             </select>
-            <input id="aCtx" type="number" placeholder="n_ctx override" style="width:130px" />
-            <label><input type="checkbox" id="aEnabled" checked /> Enabled</label>
           </div>
-          <div class="row">
-            <input id="aInMod" value="text,image" placeholder="Inputs" style="width:130px" />
-            <input id="aOutMod" value="text" placeholder="Outputs" style="width:110px" />
-            <input id="aSupParams" value="temperature,top_p,max_tokens,stop,seed,tools,tool_choice" placeholder="Supported params" style="flex:1" />
-            <input id="aParams" value="{}" placeholder='Default params JSON' style="flex:1" />
-            <button class="btn" id="btnAddAlias">Save Alias</button>
-            <button class="btn sec" id="btnResetAlias">New</button>
+          <div class="field">
+            <label for="aCtx">Context Override (n_ctx)</label>
+            <input id="aCtx" class="num" type="number" min="1" placeholder="auto (from discovery)" />
           </div>
-          <table><thead><tr><th>Alias</th><th>Upstream</th><th>Modality</th><th>Enabled</th><th>Context</th><th>Defaults</th><th></th></tr></thead>
-            <tbody id="aliasesTbody"></tbody></table>
+          <div class="field field-end">
+            <label class="check-label"><input type="checkbox" id="aEnabled" checked /> Enabled</label>
+          </div>
         </div>
-        <div class="card">
-          <h2>Add / Update TTS Voice Alias</h2>
-          <div class="row">
-            <input type="hidden" id="vId" />
-            <input id="vAlias" placeholder="Custom voice (e.g. narrator)" />
-            <select id="vBackend"></select>
-            <input id="vUpstream" placeholder="Upstream voice (e.g. af_sky+af_bella)" style="flex:1" />
-            <input id="vModel" placeholder="Upstream model (optional)" />
-            <label><input type="checkbox" id="vEnabled" checked /> Enabled</label>
-            <button class="btn" id="btnAddVoice">Save Voice Alias</button>
-            <button class="btn sec" id="btnResetVoice">New</button>
+        <details class="disclosure" id="dlgAliasAdv">
+          <summary>Advanced Modalities &amp; Default Params</summary>
+          <div class="disclosure-body">
+            <div class="form-grid">
+              <div class="field">
+                <label for="aInMod">Input Modalities</label>
+                <input id="aInMod" class="mono" value="text,image" />
+              </div>
+              <div class="field">
+                <label for="aOutMod">Output Modalities</label>
+                <input id="aOutMod" class="mono" value="text" />
+              </div>
+              <div class="field span-2">
+                <label for="aSupParams">Supported Parameters (comma-separated)</label>
+                <input id="aSupParams" class="mono" value="temperature,top_p,max_tokens,stop,seed,tools,tool_choice" />
+              </div>
+              <div class="field span-2">
+                <label for="aParams">Default Params JSON</label>
+                <textarea id="aParams" class="mono" rows="3">{}</textarea>
+              </div>
+            </div>
           </div>
-          <table><thead><tr><th>Alias</th><th>Upstream Voice</th><th>Upstream Model</th><th>Enabled</th><th>Backend ID</th><th></th></tr></thead>
-            <tbody id="voicesTbody"></tbody></table>
-        </div>
-      </section>
+        </details>
+      </div>
+      <div class="modal-foot">
+        <span id="errAlias" class="modal-err" role="alert"></span>
+        <button type="button" class="btn sec" data-close-dialog="dlgAlias">Cancel</button>
+        <button type="submit" class="btn" id="btnAddAlias">Save Alias</button>
+      </div>
+    </form>
+  </dialog>
 
-      <section id="tab-clients" class="hidden">
-        <div class="card">
-          <h2>Add / Update Client Profile (preserves existing keys &amp; exposures)</h2>
-          <div class="row">
-            <input type="hidden" id="cId" />
-            <input id="cName" placeholder="Client name (e.g. owu)" />
-            <input id="cDesc" placeholder="Description (optional)" style="flex:1; min-width:160px" />
-            <label><input type="checkbox" id="cAllowAll" checked /> Allow All Models</label>
-            <label><input type="checkbox" id="cCapture" /> Capture Bodies</label>
-            <label><input type="checkbox" id="cEnabled" checked /> Enabled</label>
-            <input id="cDefaults" value="{}" placeholder='Default params JSON' style="flex:1" />
-            <button class="btn" id="btnAddClient">Save Client</button>
-            <button class="btn sec" id="btnResetClient">New</button>
+  <!-- Dialog: TTS Voice Alias -->
+  <dialog id="dlgVoice" class="modal" aria-labelledby="dlgVoiceTitle">
+    <form id="formVoice" class="modal-inner" method="dialog">
+      <div class="modal-head">
+        <h3 id="dlgVoiceTitle">Add TTS Voice Alias</h3>
+        <button type="button" class="btn ghost sm" data-close-dialog="dlgVoice">Close</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="vId" />
+        <div class="form-grid">
+          <div class="field">
+            <label for="vAlias">Custom Voice Alias</label>
+            <input id="vAlias" class="mono" placeholder="e.g. narrator" required />
           </div>
-          <table><thead><tr><th>Name</th><th>Description</th><th>ID</th><th>Enabled</th><th>Allow All</th><th>Capture</th><th>Defaults</th><th></th></tr></thead>
-            <tbody id="clientsTbody"></tbody></table>
+          <div class="field">
+            <label for="vBackend">TTS Engine Endpoint</label>
+            <select id="vBackend" required></select>
+          </div>
+          <div class="field span-2">
+            <label for="vUpstream">Upstream Voice</label>
+            <input id="vUpstream" class="mono" list="dlVoices" placeholder="e.g. af_sky+af_bella" required />
+          </div>
+          <div class="field">
+            <label for="vModel">Upstream Model (optional)</label>
+            <input id="vModel" class="mono" list="dlModels" placeholder="Leave blank for default" />
+          </div>
+          <div class="field field-end">
+            <label class="check-label"><input type="checkbox" id="vEnabled" checked /> Enabled</label>
+          </div>
         </div>
-        <div class="card">
-          <h2>Per-Client Model Exposure &amp; Metadata Enrichment</h2>
-          <div class="row">
-            <input type="hidden" id="eId" />
-            <select id="eClient"></select>
-            <input id="eModel" placeholder="Exposed Model/Alias Name" />
+      </div>
+      <div class="modal-foot">
+        <span id="errVoice" class="modal-err" role="alert"></span>
+        <button type="button" class="btn sec" data-close-dialog="dlgVoice">Cancel</button>
+        <button type="submit" class="btn" id="btnAddVoice">Save Voice Alias</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Dialog: Client Profile -->
+  <dialog id="dlgClient" class="modal" aria-labelledby="dlgClientTitle">
+    <form id="formClient" class="modal-inner" method="dialog">
+      <div class="modal-head">
+        <h3 id="dlgClientTitle">Add Client Profile</h3>
+        <button type="button" class="btn ghost sm" data-close-dialog="dlgClient">Close</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="cId" />
+        <div class="form-grid">
+          <div class="field">
+            <label for="cName">Client Name</label>
+            <input id="cName" placeholder="e.g. owu" required />
+          </div>
+          <div class="field">
+            <label for="cDesc">Description (optional)</label>
+            <input id="cDesc" placeholder="Short description" />
+          </div>
+        </div>
+        <div class="check-row">
+          <label class="check-label"><input type="checkbox" id="cEnabled" checked /> Enabled</label>
+          <label class="check-label"><input type="checkbox" id="cAllowAll" checked /> Allow All Models</label>
+          <label class="check-label"><input type="checkbox" id="cCapture" /> Capture Bodies</label>
+        </div>
+        <details class="disclosure" id="dlgClientAdv">
+          <summary>Default Request Params JSON</summary>
+          <div class="disclosure-body">
+            <div class="field">
+              <label for="cDefaults">Default Params JSON</label>
+              <textarea id="cDefaults" class="mono" rows="3">{}</textarea>
+              <span class="field-hint">Merged into outgoing requests when not already set by the client.</span>
+            </div>
+          </div>
+        </details>
+      </div>
+      <div class="modal-foot">
+        <span id="errClient" class="modal-err" role="alert"></span>
+        <button type="button" class="btn sec" data-close-dialog="dlgClient">Cancel</button>
+        <button type="submit" class="btn" id="btnAddClient">Save Client</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Dialog: Client Model Exposure -->
+  <dialog id="dlgExposure" class="modal" aria-labelledby="dlgExposureTitle">
+    <form id="formExposure" class="modal-inner" method="dialog">
+      <div class="modal-head">
+        <h3 id="dlgExposureTitle">Add Client Model Exposure</h3>
+        <button type="button" class="btn ghost sm" data-close-dialog="dlgExposure">Close</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="eId" />
+        <div class="form-grid">
+          <div class="field">
+            <label for="eClient">Client Profile</label>
+            <select id="eClient" required></select>
+          </div>
+          <div class="field">
+            <label for="eModel">Exposed Model / Alias Name</label>
+            <input id="eModel" class="mono" list="dlModels" placeholder="e.g. flash-next" required />
+          </div>
+          <div class="field">
+            <label for="eBackend">Pin Engine Endpoint (optional)</label>
             <select id="eBackend"></select>
-            <input id="eUpstream" placeholder="Upstream model (optional)" />
-            <input id="eCtx" type="number" placeholder="n_ctx override" style="width:130px" />
           </div>
-          <div class="row">
-            <input id="eInMod" value="text,image" placeholder="Inputs" style="width:120px" />
-            <input id="eOutMod" value="text" placeholder="Outputs" style="width:100px" />
-            <input id="eSupParams" value="temperature,top_p,max_tokens,stop,seed,tools,tool_choice" placeholder="Supported parameters" style="flex:1" />
-            <input id="eOverrides" value="{}" placeholder='Param overrides JSON (!key forces)' style="flex:1" />
-            <label><input type="checkbox" id="eEnabled" checked /> Enabled</label>
-            <button class="btn" id="btnAddExposure">Save Exposure</button>
-            <button class="btn sec" id="btnResetExposure">New</button>
+          <div class="field">
+            <label for="eUpstream">Upstream Model Override (optional)</label>
+            <input id="eUpstream" class="mono" list="dlModels" placeholder="Leave blank to inherit" />
           </div>
-          <div class="row">
-            <select id="expClientFilter" style="width:260px"></select>
+          <div class="field">
+            <label for="eCtx">Context Override (n_ctx)</label>
+            <input id="eCtx" class="num" type="number" min="1" placeholder="auto" />
           </div>
-          <table><thead><tr><th>Client ID</th><th>Model</th><th>Enabled</th><th>In / Out</th><th>n_ctx</th><th>Overrides</th><th></th></tr></thead>
-            <tbody id="exposuresTbody"></tbody></table>
+          <div class="field field-end">
+            <label class="check-label"><input type="checkbox" id="eEnabled" checked /> Enabled</label>
+          </div>
         </div>
-        <div class="card">
-          <h2>Client API Keys (<span class="mono">uem_client_...</span>)</h2>
-          <div class="row">
-            <input id="ckName" placeholder="Key label (e.g. owu-prod)" />
-            <select id="kClientId" style="flex:1"></select>
-            <button class="btn" id="btnCreateClientKey">Generate Client Key</button>
+        <details class="disclosure" id="dlgExposureAdv">
+          <summary>Advanced Metadata &amp; Param Overrides</summary>
+          <div class="disclosure-body">
+            <div class="form-grid">
+              <div class="field">
+                <label for="eInMod">Input Modalities</label>
+                <input id="eInMod" class="mono" value="text,image" />
+              </div>
+              <div class="field">
+                <label for="eOutMod">Output Modalities</label>
+                <input id="eOutMod" class="mono" value="text" />
+              </div>
+              <div class="field span-2">
+                <label for="eSupParams">Supported Parameters</label>
+                <input id="eSupParams" class="mono" value="temperature,top_p,max_tokens,stop,seed,tools,tool_choice" />
+              </div>
+              <div class="field span-2">
+                <label for="eOverrides">Param Overrides JSON</label>
+                <textarea id="eOverrides" class="mono" rows="3">{}</textarea>
+                <span class="field-hint">Prefix a key with <span class="mono">!</span> (e.g. <span class="mono">{"!temperature": 0.2}</span>) to force-override client values.</span>
+              </div>
+            </div>
           </div>
-          <div id="newClientKeyBox" class="hidden card" style="border-color:var(--ok)">
-            <strong>Copy this client key now (shown once):</strong>
-            <pre id="newClientKeyVal" class="mono"></pre>
-          </div>
-          <table><thead><tr><th>Name</th><th>Prefix</th><th>Client ID</th><th>Last Used</th><th></th></tr></thead>
-            <tbody id="clientKeysTbody"></tbody></table>
-        </div>
-      </section>
+        </details>
+      </div>
+      <div class="modal-foot">
+        <span id="errExposure" class="modal-err" role="alert"></span>
+        <button type="button" class="btn sec" data-close-dialog="dlgExposure">Cancel</button>
+        <button type="submit" class="btn" id="btnAddExposure">Save Exposure</button>
+      </div>
+    </form>
+  </dialog>
 
-      <section id="tab-inspector" class="hidden">
-        <div class="card">
-          <h2>Stream Inspector — Live Raw Request / Response Examiner (SSE)</h2>
-          <div class="row">
-            <button class="btn" id="btnInspStart">Connect Live Stream</button>
-            <button class="btn sec" id="btnInspStop">Disconnect</button>
-            <button class="btn sec" id="btnInspClear">Clear</button>
-            <span id="inspStatus" class="muted">Disconnected (enable Logging in UEM Administration and Capture Bodies globally or per-client)</span>
+  <!-- Dialog: Captured Body Viewer -->
+  <dialog id="dlgBody" class="modal modal-wide" aria-labelledby="dlgBodyTitle">
+    <div class="modal-inner">
+      <div class="modal-head">
+        <h3 id="dlgBodyTitle">Captured Request / Response Body</h3>
+        <button type="button" class="btn ghost sm" data-close-dialog="dlgBody">Close</button>
+      </div>
+      <div class="modal-body">
+        <div class="grid2">
+          <div>
+            <div class="pane-head">
+              <span class="muted">Incoming Request</span>
+              <button type="button" class="btn sec sm" data-copy-el="bmRawReq">Copy</button>
+            </div>
+            <pre id="bmRawReq"></pre>
           </div>
-          <div id="liveList"></div>
-        </div>
-      </section>
-
-      <section id="tab-logs" class="hidden">
-        <div id="logsDisabledBanner" class="card hidden" style="border-color:var(--warn)">
-          <strong>Logging &amp; Scratch storage is currently disabled.</strong>
-          <span class="muted">Configure and test both network Scratch and Log Storage locations in <strong>UEM Administration</strong> to enable logging.</span>
-        </div>
-        <div class="card">
-          <div class="row" style="justify-content:space-between; margin-bottom:8px">
-            <h2 style="margin:0">Telemetry &amp; Flush Settings</h2>
-            <button class="btn sec" id="btnFlush">Flush Scratch</button>
-          </div>
-          <div class="row">
-            <label><input type="checkbox" id="setCapture" /> Global Capture Bodies</label>
-            <label class="muted">Flush (min):</label><input id="setFlush" type="number" min="1" max="43200" style="width:85px" />
-            <label class="muted">Archive (days):</label><input id="setArchive" type="number" min="1" max="3650" style="width:75px" />
-            <label class="muted">Poll (sec):</label><input id="setPoll" type="number" min="5" max="86400" style="width:75px" />
-            <button class="btn" id="btnSaveSettings">Save</button>
+          <div>
+            <div class="pane-head">
+              <span class="muted">Rewritten Request</span>
+              <button type="button" class="btn sec sm" data-copy-el="bmRewReq">Copy</button>
+            </div>
+            <pre id="bmRewReq"></pre>
           </div>
         </div>
-        <div class="card">
-          <h2>Recent Requests (from Scratch)</h2>
-          <div class="row">
-            <input id="logClientFilter" placeholder="Filter by client name" />
-            <button class="btn sec" id="btnRefreshLogs">Refresh</button>
+        <div>
+          <div class="pane-head">
+            <span class="muted">Raw Response</span>
+            <button type="button" class="btn sec sm" data-copy-el="bmRawResp">Copy</button>
           </div>
-          <table><thead><tr><th>Time</th><th>Client</th><th>Endpoint</th><th>Model &rarr; Upstream</th><th>Status</th><th>TTFT / Total</th><th>Tokens</th><th>Body</th></tr></thead>
-            <tbody id="reqLogsTbody"></tbody></table>
+          <pre id="bmRawResp"></pre>
         </div>
-        <div id="bodyModal" class="card hidden">
-          <h2>Captured Body</h2>
-          <div class="grid2">
-            <div><strong class="muted">Incoming Request</strong><pre id="bmRawReq"></pre></div>
-            <div><strong class="muted">Rewritten Request</strong><pre id="bmRewReq"></pre></div>
-          </div>
-          <div><strong class="muted">Raw Response</strong><pre id="bmRawResp"></pre></div>
-        </div>
-        <div class="card">
-          <h2>Audit &amp; Sync Events</h2>
-          <table><thead><tr><th>Time</th><th>Category</th><th>Actor</th><th>Message</th></tr></thead>
-            <tbody id="auditLogsTbody"></tbody></table>
-        </div>
-      </section>
-
-      <section id="tab-admin" class="hidden">
-        <div class="card">
-          <h2>Scratch &amp; Log Storage (Network / SMB Only)</h2>
-          <div class="muted" style="margin-bottom:10px">
-            Both locations must point to a network mount (SMB/CIFS/NFS via <span class="mono">\\host\share\path</span>, <span class="mono">smb://host/share/path</span> mapped in <span class="mono">UEM_SMB_MOUNT_MAP</span>, or a mounted network path). Logging and Scratch stay disabled until both locations pass Read/Write testing.
-          </div>
-          <div class="row">
-            <label class="muted" style="min-width:140px">Scratch Location:</label>
-            <input id="stScratchPath" placeholder="\\nas\uem\scratch or /mnt/smb/uem/scratch" style="flex:1; min-width:240px" />
-            <button class="btn sec" id="btnTestScratch">Test Read/Write</button>
-            <span id="stScratchPill" class="pill warn">Untested</span>
-          </div>
-          <div class="row">
-            <label class="muted" style="min-width:140px">Log Storage Location:</label>
-            <input id="stLogPath" placeholder="\\nas\uem\logs or /mnt/smb/uem/logs" style="flex:1; min-width:240px" />
-            <button class="btn sec" id="btnTestLogs">Test Read/Write</button>
-            <span id="stLogPill" class="pill warn">Untested</span>
-          </div>
-          <div class="row" style="margin-top:12px">
-            <label><input type="checkbox" id="stLoggingEnabled" disabled /> Enable Logging (includes Scratch)</label>
-            <button class="btn" id="btnSaveStorage">Apply Storage Settings</button>
-            <span id="stStorageMeta" class="muted"></span>
-          </div>
-        </div>
-
-        <div class="card">
-          <h2>UEM Management Bearer Tokens (<span class="mono">uem_admin_...</span>)</h2>
-          <div class="row">
-            <input id="akName" placeholder="Admin key label (e.g. cosmos-agent, cli-ops)" style="flex:1" />
-            <button class="btn" id="btnCreateAdminKey">Generate Admin Token</button>
-          </div>
-          <div id="newAdminKeyBox" class="hidden card" style="border-color:var(--ok)">
-            <strong>Copy this admin token now (shown once):</strong>
-            <pre id="newAdminKeyVal" class="mono"></pre>
-          </div>
-          <table><thead><tr><th>Name</th><th>Prefix</th><th>Last Used</th><th></th></tr></thead>
-            <tbody id="adminKeysTbody"></tbody></table>
-        </div>
-
-        <div class="card">
-          <h2>Change Admin Password</h2>
-          <div class="row">
-            <input id="pwUser" value="admin" style="width:110px" />
-            <input id="pwCur" type="password" placeholder="Current password" style="flex:1" />
-            <input id="pwNew" type="password" placeholder="New password (8+ chars)" style="flex:1" />
-            <button class="btn sec" id="btnChangePw">Update</button>
-          </div>
-        </div>
-      </section>
-    </main>
-  </div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn sec" data-close-dialog="dlgBody">Close</button>
+      </div>
+    </div>
+  </dialog>
 
 <script src="/assets/app.js?v={{UEM_VERSION}}" defer></script>
 </body>
