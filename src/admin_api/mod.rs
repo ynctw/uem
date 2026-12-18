@@ -200,7 +200,25 @@ mod tests {
         let html = String::from_utf8(body.to_vec()).unwrap();
         let expected = format!("v{}", env!("CARGO_PKG_VERSION"));
         assert!(html.contains(&expected), "missing {expected} in index.html");
+        assert!(
+            html.contains(&format!(r#"id="appVersion" class="mono actor-version">{expected}<"#)),
+            "missing topbar #appVersion with {expected}"
+        );
         assert!(!html.contains("{{UEM_VERSION}}"), "unreplaced placeholder");
+        for dlg_id in [
+            "dlgBackend",
+            "dlgAlias",
+            "dlgVoice",
+            "dlgClient",
+            "dlgExposure",
+            "dlgBody",
+        ] {
+            assert!(
+                html.contains(&format!(r#"<dialog id="{dlg_id}""#)),
+                "missing modal dialog #{dlg_id}"
+            );
+        }
+        assert!(!html.contains("onclick="), "inline onclick handler forbidden by CSP");
     }
 
     #[tokio::test]
