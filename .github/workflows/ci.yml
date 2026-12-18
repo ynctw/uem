@@ -4,6 +4,13 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch, tag, or commit SHA to test and publish'
+        required: false
+        default: 'main'
+        type: string
 
 permissions:
   contents: read
@@ -13,6 +20,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || '' }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -24,9 +33,17 @@ jobs:
     needs: rust-test
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || '' }}
       - name: Build and boot via docker compose up
         run: |
-          docker compose up -d --build
+          cat > "$RUNNER_TEMP/ci-override.yml" <<'EOF'
+          services:
+            uem:
+              environment:
+                UEM_ALLOW_LOCAL_STORAGE_FOR_TESTS: "1"
+          EOF
+          docker compose -f docker-compose.yml -f "$RUNNER_TEMP/ci-override.yml" up -d --build
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:8090/ >/dev/null 2>&1; then
               echo "UEM HTTP ready on attempt $i"
@@ -36,7 +53,7 @@ jobs:
           done
           curl -fsS http://127.0.0.1:8090/ | grep -q "Unified Endpoint Management"
 
-      - name: Verify fail-closed auth, admin API, and flush
+      - name: Verify fail-closed auth, storage gate, admin API, and flush
         run: |
           # Unauthenticated /v1/models must fail closed with 401
           code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8090/v1/models)
@@ -44,20 +61,103 @@ jobs:
           test "$code" = "401"
 
           # Extract bootstrapped admin token from the mode-0600 bootstrap file (secrets are not logged by default)
-          TOKEN=$(docker compose exec -T uem cat /data/bootstrap-credentials.txt | grep -oE 'uem_admin_[0-9a-f]+' | head -n1)
+          TOKEN=$(docker compose -f docker-compose.yml -f "$RUNNER_TEMP/ci-override.yml" exec -T uem cat /data/bootstrap-credentials.txt | grep -oE 'uem_admin_[0-9a-f]+' | head -n1)
           test -n "$TOKEN"
 
-          # Authenticated status, models, and flush must succeed
+          # Authenticated status and models must succeed
           VER=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
           curl -fsS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8090/api/admin/status | grep -q "\"version\":\"$VER\""
           curl -fsS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8090/v1/models | grep -q '"object":"list"'
+
+          # Pass the storage verification gate before enabling telemetry logging and flushing
+          curl -fsS -X POST \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "Content-Type: application/json" \
+            -d '{"target":"scratch","path":"/scratch"}' \
+            http://127.0.0.1:8090/api/admin/storage/test | grep -q '"resolved_path"'
+          curl -fsS -X POST \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "Content-Type: application/json" \
+            -d '{"target":"logs","path":"/logs"}' \
+            http://127.0.0.1:8090/api/admin/storage/test | grep -q '"resolved_path"'
+          curl -fsS -X POST \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "Content-Type: application/json" \
+            -d '{"scratch_path":"/scratch","log_path":"/logs","logging_enabled":true}' \
+            http://127.0.0.1:8090/api/admin/storage | grep -q '"logging_enabled":true'
+
+          # Flush must succeed once logging is enabled
           curl -fsS -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8090/api/admin/flush | grep -q '"flushed_at"'
 
       - name: Verify graceful SIGTERM shutdown flush
         run: |
-          docker compose stop uem
-          docker compose logs uem | grep -q "shutdown flush complete"
+          docker compose -f docker-compose.yml -f "$RUNNER_TEMP/ci-override.yml" stop uem
+          docker compose -f docker-compose.yml -f "$RUNNER_TEMP/ci-override.yml" logs uem | grep -q "shutdown flush complete"
 
       - name: Cleanup
         if: always()
-        run: docker compose down -v
+        run: |
+          if [ -f "$RUNNER_TEMP/ci-override.yml" ]; then
+            docker compose -f docker-compose.yml -f "$RUNNER_TEMP/ci-override.yml" down -v
+          else
+            docker compose down -v
+          fi
+
+  publish:
+    runs-on: ubuntu-latest
+    needs: [rust-test, docker-smoke-test]
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || '' }}
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Build and push image to GHCR
+        env:
+          IS_MAIN: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.ref == 'main') }}
+        run: |
+          set -euo pipefail
+          VER=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          SHORT_SHA=$(git rev-parse --short=7 HEAD)
+          test -n "$VER"
+          test -n "$SHORT_SHA"
+
+          TAGS=(
+            -t "ghcr.io/ynctw/uem:${VER}"
+            -t "ghcr.io/ynctw/uem:git-${SHORT_SHA}"
+          )
+          if [ "$IS_MAIN" = "true" ]; then
+            TAGS+=(-t "ghcr.io/ynctw/uem:latest")
+          fi
+
+          docker buildx build \
+            --platform linux/amd64 \
+            --push \
+            --cache-from type=gha \
+            --cache-to type=gha,mode=max \
+            --label "org.opencontainers.image.source=https://github.com/ynctw/uem" \
+            "${TAGS[@]}" \
+            .
+
+      - name: Prune untagged GHCR manifests
+        uses: actions/delete-package-versions@v5
+        continue-on-error: true
+        with:
+          package-name: uem
+          package-type: container
+          min-versions-to-keep: 0
+          delete-only-untagged-versions: true
+
+      - name: Prune old git-SHA GHCR versions
+        uses: actions/delete-package-versions@v5
+        continue-on-error: true
+        with:
+          package-name: uem
+          package-type: container
+          min-versions-to-keep: 10
+          ignore-versions: '^(latest|[0-9]+\.[0-9]+\.[0-9]+)'

@@ -27,3 +27,15 @@ Set `UEM_ADMIN_PASSWORD` to skip password generation.
 Open `http://<host>:8090` for the Web GUI, or use `uem ctl --url http://<host>:8090 --token <uem_admin_...> status`.
 `GET /metrics` answers `404` until you set `UEM_METRICS_TOKEN`. Every environment setting is listed
 in [`AGENT_GUIDE.md`](AGENT_GUIDE.md).
+
+## Container Images
+
+Pre-built `linux/amd64` images are published to GitHub Container Registry at `ghcr.io/ynctw/uem` on every push to `main` (and via manual `workflow_dispatch` for a chosen branch or commit SHA):
+
+- `ghcr.io/ynctw/uem:<version>` — matches `version` in `Cargo.toml`
+- `ghcr.io/ynctw/uem:git-<sha>` — 7-character commit SHA
+- `ghcr.io/ynctw/uem:latest` — `main` builds only
+
+```bash
+docker pull ghcr.io/ynctw/uem:<version>
+```
