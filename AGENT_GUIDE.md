@@ -22,6 +22,9 @@ export UEM_ADMIN_TOKEN="uem_admin_..."
 export UEM_CUSTOM_CA_BUNDLE="/path/to/lab-root-ca.pem"
 ```
 
+## Container Images
+- Published `linux/amd64` container images live at `ghcr.io/ynctw/uem` with tags `<version>` (matching `Cargo.toml` and the Web GUI version badge), `git-<sha>`, and `latest` (`main` only).
+
 ## Parameter Defaults & Force-Overrides (`!key`)
 In `client.default_params`, `alias.default_params`, and `exposure.param_overrides` (merged in that precedence order, lowest to highest):
 - `"temperature": 0.6` — **default-if-absent**: applied only if the client did not specify `temperature`.
